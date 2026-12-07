@@ -515,6 +515,12 @@ test("compresses a verified closed segment and keeps locator reads available", (
   });
   appendSegmentedEvents(config, [next], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
 
+  const indexed = createStorage({ home });
+  try {
+    assert.equal(indexed.health().index_synchronized, true);
+  } finally {
+    indexed.close();
+  }
   const report = runMaintenanceOnce(config);
 
   assert.equal(report.compressed, 1);
@@ -522,6 +528,12 @@ test("compresses a verified closed segment and keeps locator reads available", (
   assert.equal(record.compressed, true);
   assert.equal(fs.existsSync(path.join(home, record.path)), true);
   assert.deepEqual(readLocatedEvent(config, firstLocation), first);
+  const readOnly = createStorage({ home, readOnly: true });
+  try {
+    assert.equal(readOnly.health().index_synchronized, true);
+  } finally {
+    readOnly.close();
+  }
 });
 
 test("rebuilds a deleted index with locators that allow archived payload clearing", () => {
@@ -590,6 +602,12 @@ test("expires configured raw history while preserving session summaries", () => 
   });
   appendSegmentedEvents(config, [next], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
 
+  const indexed = createStorage({ config });
+  try {
+    assert.equal(indexed.health().index_synchronized, true);
+  } finally {
+    indexed.close();
+  }
   const report = runMaintenanceOnce(config, { now: () => new Date("2026-08-06T00:00:00.000Z") });
 
   assert.equal(report.expired, 1);
@@ -598,6 +616,13 @@ test("expires configured raw history while preserving session summaries", () => 
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM events WHERE event_id = ?1").get(oldEvent.event_id)?.count, 0);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sessions WHERE session_id = ?1").get(oldEvent.session_id)?.count, 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM session_summaries WHERE session_id = ?1").get(oldEvent.session_id)?.count, 1);
+  const reopened = createStorage({ config });
+  try {
+    assert.equal(reopened.health().index_synchronized, true);
+    assert.equal(reopened.getSessionMemorySummary(oldEvent.session_id)?.session_id, oldEvent.session_id);
+  } finally {
+    reopened.close();
+  }
   db.close();
 });
 

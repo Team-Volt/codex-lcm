@@ -6,7 +6,7 @@ import { decodePersistedEvent } from "./event-codec.ts";
 import type { NormalizedEvent } from "./events.ts";
 import { extractFileReferences } from "./file-refs.ts";
 import { overflowReferenceFromEvent } from "./overflow.ts";
-import { rawLogState, readAllRawEvents, readRawEvents, segmentedRawLogState, type RawEventLocation, type RawLogState } from "./raw-log.ts";
+import { rawLogState, readAllRawEvents, readRawEvents, segmentedRawLogState, type LocatedRawEvent, type RawEventLocation, type RawLogState } from "./raw-log.ts";
 import { eventSearchText } from "./storage-context.ts";
 import { recordValue, rowToSessionMemorySummary, rowToSummaryNode } from "./storage-rows.ts";
 import { createSearchIndexTables, initializeStorageSchema } from "./storage-schema.ts";
@@ -162,11 +162,14 @@ export function writableIndexHealth(
   graphNodeCounts: Record<string, number>,
   graphEdgeCounts: Record<string, number>,
 ): Health {
+  const segmentHealth = segmentStorageHealth(config);
   return {
-    ...segmentStorageHealth(config),
+    ...segmentHealth,
     home: config.home, raw_log_path: config.rawLogPath, index_path: config.indexPath,
     raw_log_exists: fs.existsSync(config.rawLogPath), index_exists: fs.existsSync(config.indexPath),
     index_available: true, ...(indexError ? { index_error: indexError } : {}),
+    index_synchronized: segmentHealth.migration_state !== "pending" && segmentHealth.migration_state !== "error"
+      && isRawLogIndexed(db, config),
     event_count: scalar(db, "SELECT COUNT(*) AS count FROM events"),
     session_count: scalar(db, "SELECT COUNT(*) AS count FROM sessions"),
     graph_node_count: sumCounts(graphNodeCounts), graph_edge_count: sumCounts(graphEdgeCounts),
@@ -216,22 +219,31 @@ export function knownEventIds(db: DatabaseSync | undefined, rawLogPath: string, 
   return known;
 }
 
-export function indexedEventsById(db: DatabaseSync): Map<string, string> {
-  return new Map(db.prepare(`SELECT event_id, ${STORED_EVENT_JSON_SQL} AS raw_json FROM events`).all().map((row) => {
-    const record = recordValue(row);
-    return [String(record.event_id), String(record.raw_json)];
-  }));
-}
-
 export function indexedRawLogState(db: DatabaseSync): string | undefined {
   const row = recordValue(db.prepare("SELECT value FROM index_metadata WHERE key = ?1").get(RAW_LOG_INDEX_STATE_KEY));
   return typeof row.value === "string" ? row.value : undefined;
 }
 
-export function indexedActiveLogIsAppendOnly(db: DatabaseSync, config: LcmConfig): boolean {
+export function indexedActiveLogIsAppendOnly(db: DatabaseSync, current: RawLogState): boolean {
   const parsed = parsedIndexedRawLogState(db);
-  const current = segmentedRawLogState(config);
   return parsed !== undefined && parsed.segmentState === current.segmentState && current.size > parsed.size;
+}
+
+export function indexedActiveEventsMatch(db: DatabaseSync, events: readonly LocatedRawEvent[]): boolean {
+  const segmentId = events[0]?.location?.segmentId;
+  if (!segmentId) return false;
+  const eventsById = new Map(events.map((located) => [located.event.event_id, located]));
+  const indexed = db.prepare(`
+    SELECT event_id, raw_offset, raw_length, raw_json FROM events WHERE segment_id = ?1 OR segment_id IS NULL
+  `).iterate(segmentId);
+  for (const row of indexed) {
+    const located = typeof row.event_id === "string" ? eventsById.get(row.event_id) : undefined;
+    if (!located?.location
+      || row.raw_offset !== located.location.offset
+      || row.raw_length !== located.location.length
+      || row.raw_json !== JSON.stringify(located.event)) return false;
+  }
+  return true;
 }
 
 function parsedIndexedRawLogState(db: DatabaseSync): { readonly size: number; readonly segmentState?: string } | undefined {
@@ -260,6 +272,11 @@ export function recordRawLogState(db: DatabaseSync, state: RawLogState): void {
     INSERT INTO index_metadata (key, value) VALUES (?1, ?2)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `).run(RAW_LOG_INDEX_STATE_KEY, JSON.stringify(state));
+}
+
+export function advanceRawLogState(db: DatabaseSync, before: RawLogState, after: RawLogState): void {
+  db.prepare("UPDATE index_metadata SET value = ?1 WHERE key = ?2 AND value = ?3")
+    .run(JSON.stringify(after), RAW_LOG_INDEX_STATE_KEY, JSON.stringify(before));
 }
 
 export function invalidateRawLogState(db: DatabaseSync): void {

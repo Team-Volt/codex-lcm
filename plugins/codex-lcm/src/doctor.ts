@@ -46,12 +46,22 @@ export function buildDoctorReport(args: {
       "Run `codex-lcm health --json`; if the index is corrupt, move it aside and re-import or let hooks rebuild it.",
       args.health.index_error ? "fail" : "warn",
     ),
+    ...(args.health.index_available ? [check(
+      "index-freshness",
+      "Index freshness",
+      args.health.index_synchronized === true,
+      "The SQLite index is synchronized with the raw event log.",
+      "The SQLite index is behind the raw log or its synchronization could not be confirmed. Recall may be incomplete.",
+      "Let a capture hook run to replay the raw log, then run doctor again.",
+    )] : []),
     check(
       "event-capture",
       "Event capture",
       args.health.event_count > 0,
-      `${args.health.event_count} events are indexed.`,
-      "No LCM events are indexed yet.",
+      args.health.index_available
+        ? `${args.health.event_count} events are indexed.`
+        : `${args.health.event_count} events are present in the active raw log.`,
+      args.health.index_available ? "No LCM events are indexed yet." : "No events are present in the active raw log.",
       "Start a new Codex session after installing hooks, or run `codex-lcm import-codex-sessions` to backfill existing sessions.",
     ),
     summaryIndexCheck(args.health),
