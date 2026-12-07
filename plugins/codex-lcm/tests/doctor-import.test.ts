@@ -3,8 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
+import { loadConfig } from "../src/config.ts";
 import { importCodexSessions } from "../src/codex-import.ts";
 import { normalizeHookEvent } from "../src/events.ts";
+import { appendSegmentedEvents } from "../src/raw-log.ts";
 import { createStorage } from "../src/storage.ts";
 import { assertCliOk, runCli, runMcp, tempHome } from "./helpers.ts";
 
@@ -147,7 +149,8 @@ test("Codex transcript import preserves searchable sanitized overflow across ret
     const overflowDir = path.join(home, "overflow");
     const files = fs.readdirSync(overflowDir);
     assert.equal(files.length, 1);
-    fs.unlinkSync(path.join(overflowDir, files[0]));
+    const blob = path.join(overflowDir, files[0]);
+    fs.writeFileSync(blob, Buffer.alloc(fs.statSync(blob).size, "x"));
 
     const retry = runCli(importArgs, { env });
     assertCliOk(retry);
@@ -157,6 +160,63 @@ test("Codex transcript import preserves searchable sanitized overflow across ret
     const [restored] = runMcp([search], env);
     assert.deepEqual(restored.result.structuredContent.overflow_matches, matches);
   } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(sourceDir, { recursive: true, force: true });
+  }
+});
+
+test("retention cannot remove overflow from a pending transcript import batch", async () => {
+  const sourceDir = tempHome("codex-lcm-overflow-retention-source-");
+  const home = tempHome("codex-lcm-overflow-retention-");
+  const source = path.join(sourceDir, "session.jsonl");
+  const env = { CODEX_LCM_HOME: home, CODEX_LCM_RETENTION_DAYS: "1" };
+  const config = loadConfig({ env });
+  const marker = "verdigrisretentionoverflow";
+  const seed = createStorage({ config });
+  seed.close();
+  const event = (sessionId: string) => normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/overflow-retention", prompt: sessionId }),
+    now: () => new Date("2000-01-01T00:00:00Z"),
+  });
+  appendSegmentedEvents(config, [event("expired"), event("active")], { segmentCapBytes: 1 });
+  fs.writeFileSync(source, [
+    JSON.stringify({ type: "session_meta", payload: { id: "overflow-retention" } }),
+    JSON.stringify({
+      type: "response_item",
+      payload: { type: "function_call_output", output: `${"retention fixture ".repeat(4000)}${marker}` },
+    }),
+    ...Array<string>(998).fill('{"type":"ignored"}'),
+  ].join("\n") + "\n");
+
+  const storage = createStorage({ config });
+  try {
+    const prune = () => {
+      const result = runCli(["maintain", "--once"], { env });
+      assertCliOk(result);
+      return JSON.parse(result.stdout).expired;
+    };
+    let expiredDuringImport: number | undefined;
+    const report = await importCodexSessions(storage, {
+      from: source,
+      progress: (progress) => {
+        if (progress.records_read === 1000 && progress.events_imported === 0) {
+          expiredDuringImport = prune();
+        }
+      },
+    });
+    assert.equal(report.events_imported, 2);
+    assert.equal(expiredDuringImport, 0, "maintenance must leave uncommitted overflow alone");
+    assert.equal(prune(), 1, "retention can resume after the batch commits");
+    const [response] = runMcp([{
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "lcm_grep", arguments: { query: marker, contentScope: "overflow" } },
+    }], env);
+    assert.equal(response.result.structuredContent.overflow_matches.length, 1);
+  } finally {
+    storage.close();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(sourceDir, { recursive: true, force: true });
   }
