@@ -4,6 +4,7 @@ import path from "node:path";
 
 import type { LcmConfig } from "./config.ts";
 import { normalizeHookEvent, type NormalizedEvent, type NormalizeHookEventArgs } from "./events.ts";
+import { fsyncDirectory } from "./raw-segments.ts";
 import { sha256 } from "./redact.ts";
 
 export const DEFAULT_OVERFLOW_READ_BYTES = 64 * 1024;
@@ -62,16 +63,19 @@ export function storeEventOverflow(config: LcmConfig, event: NormalizedEvent, in
     try {
       readVerifiedOverflowBuffer({ overflowDir: config.overflowDir, reference });
       return;
-    } catch {
-      // The source still contains the payload, so replace the unusable blob.
-    }
+    } catch {}
   }
 
-  fs.mkdirSync(config.overflowDir, { recursive: true, mode: 0o700 });
+  const firstCreatedDirectory = fs.mkdirSync(config.overflowDir, { recursive: true, mode: 0o700 });
   const temporaryPath = path.join(config.overflowDir, `.${hash}.${randomUUID()}.tmp`);
   try {
     fs.writeFileSync(temporaryPath, content, { flag: "wx", mode: 0o600, flush: true });
     fs.renameSync(temporaryPath, overflowPath);
+    fsyncDirectory(config.overflowDir);
+    if (firstCreatedDirectory) {
+      fsyncDirectory(config.home);
+      if (firstCreatedDirectory === config.home) fsyncDirectory(path.dirname(config.home));
+    }
   } finally {
     fs.rmSync(temporaryPath, { force: true });
   }

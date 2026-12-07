@@ -28,7 +28,8 @@ const FILE_REF_BACKFILL_KEY = "file_refs_backfilled_v1";
 const DELEGATION_PARENT_BACKFILL_KEY = "delegation_parent_backfilled_v1";
 const EVENT_METADATA_BACKFILL_KEY = "event_metadata_backfilled_v1";
 const EVENT_LOCATOR_METADATA_BACKFILL_KEY = "event_locator_metadata_backfilled_v1";
-const RAW_LOG_INDEX_STATE_KEY = "raw_log_index_state_v1";
+const RAW_LOG_INDEX_STATE_KEY = "raw_log_index_state_v2";
+const LEGACY_RAW_LOG_INDEX_STATE_KEY = "raw_log_index_state_v1";
 export const SEARCH_INDEX_VACUUM_KEY = "search_index_vacuum_v1";
 
 export type IndexEventResult = { readonly inserted: boolean; readonly summaryTouched: boolean };
@@ -191,14 +192,20 @@ export function rawHealth(config: LcmConfig, indexError: string | undefined): He
 }
 
 export function clearDerivedIndex(db: DatabaseSync): void {
-  db.prepare("DELETE FROM summary_node_fts").run();
-  db.prepare("DELETE FROM session_summary_fts").run();
-  db.prepare("DELETE FROM event_fts").run();
-  db.prepare("DELETE FROM summary_nodes").run();
-  db.prepare("DELETE FROM session_summaries").run();
-  db.prepare("DELETE FROM file_refs").run();
-  db.prepare("DELETE FROM events").run();
-  db.prepare("DELETE FROM sessions").run();
+  db.exec(`
+    DELETE FROM summary_node_fts WHERE rowid IN (
+      SELECT rowid FROM summary_nodes WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0)
+    );
+    DELETE FROM session_summary_fts WHERE rowid IN (
+      SELECT rowid FROM session_summaries WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0)
+    );
+    DELETE FROM summary_nodes WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0);
+    DELETE FROM session_summaries WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0);
+    DELETE FROM event_fts;
+    DELETE FROM file_refs;
+    DELETE FROM events;
+    DELETE FROM sessions WHERE event_count <> 0;
+  `);
   db.prepare("DELETE FROM index_metadata").run();
 }
 
@@ -224,6 +231,11 @@ export function indexedRawLogState(db: DatabaseSync): string | undefined {
   return typeof row.value === "string" ? row.value : undefined;
 }
 
+export function legacyRawLogIsIndexed(db: DatabaseSync, state: RawLogState): boolean {
+  const row = db.prepare("SELECT value FROM index_metadata WHERE key = ?1").get(LEGACY_RAW_LOG_INDEX_STATE_KEY);
+  return row?.value === JSON.stringify(state);
+}
+
 export function indexedActiveLogIsAppendOnly(db: DatabaseSync, current: RawLogState): boolean {
   const parsed = parsedIndexedRawLogState(db);
   return parsed !== undefined && parsed.segmentState === current.segmentState && current.size > parsed.size;
@@ -234,16 +246,21 @@ export function indexedActiveEventsMatch(db: DatabaseSync, events: readonly Loca
   if (!segmentId) return false;
   const eventsById = new Map(events.map((located) => [located.event.event_id, located]));
   const indexed = db.prepare(`
-    SELECT event_id, raw_offset, raw_length, raw_json FROM events WHERE segment_id = ?1 OR segment_id IS NULL
+    SELECT event_id, segment_id, raw_offset, raw_length, raw_json FROM events WHERE segment_id = ?1 OR segment_id IS NULL
   `).iterate(segmentId);
   for (const row of indexed) {
     const located = typeof row.event_id === "string" ? eventsById.get(row.event_id) : undefined;
-    if (!located?.location
-      || row.raw_offset !== located.location.offset
-      || row.raw_length !== located.location.length
-      || row.raw_json !== JSON.stringify(located.event)) return false;
+    if (!located || !indexedEventMatches(row, located)) return false;
   }
   return true;
+}
+
+export function indexedEventMatches(row: Record<string, unknown>, located: LocatedRawEvent): boolean {
+  return located.location !== undefined
+    && row.segment_id === located.location.segmentId
+    && row.raw_offset === located.location.offset
+    && row.raw_length === located.location.length
+    && (row.raw_json === "" || row.raw_json === JSON.stringify(located.event));
 }
 
 function parsedIndexedRawLogState(db: DatabaseSync): { readonly size: number; readonly segmentState?: string } | undefined {

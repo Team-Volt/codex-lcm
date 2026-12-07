@@ -156,7 +156,7 @@ function fail(): never {
   throw new Error("Malformed segment manifest.");
 }
 
-function fsyncDirectory(directory: string): void {
+export function fsyncDirectory(directory: string): void {
   if (process.platform === "win32") return;
   const descriptor = fs.openSync(directory, "r");
   try {

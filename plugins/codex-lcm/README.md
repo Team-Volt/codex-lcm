@@ -61,7 +61,9 @@ node bin/codex-lcm cleanup --apply --json
 state, and recommendations. When SQLite is available, `health --json` includes
 `index_synchronized`. A false value means the raw log and the last confirmed
 index state differ, or a legacy migration is incomplete. Recall may miss events
-until a capture hook or another writable command replays the log.
+until a capture hook or another writable command replays the log. On upgrade,
+the first writable command checks older synchronization markers against the
+raw log before reporting the index as current.
 `import-codex-sessions` imports existing Codex
 session JSONL files from `~/.codex/sessions` unless `--from PATH` is provided.
 It leaves source transcripts untouched and skips duplicate event IDs on repeated

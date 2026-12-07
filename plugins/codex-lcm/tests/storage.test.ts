@@ -608,6 +608,13 @@ test("expires configured raw history while preserving session summaries", () => 
   } finally {
     indexed.close();
   }
+  const missed = normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "retention-missed", cwd: "/tmp/retention", prompt: "pending replay" }),
+    env: {},
+    now: () => new Date("2026-08-06T01:00:00.000Z"),
+  });
+  appendSegmentedEvents(config, [missed]);
   const report = runMaintenanceOnce(config, { now: () => new Date("2026-08-06T00:00:00.000Z") });
 
   assert.equal(report.expired, 1);
@@ -620,6 +627,8 @@ test("expires configured raw history while preserving session summaries", () => 
   try {
     assert.equal(reopened.health().index_synchronized, true);
     assert.equal(reopened.getSessionMemorySummary(oldEvent.session_id)?.session_id, oldEvent.session_id);
+    assert.equal(reopened.hasEvent(missed.event_id), true);
+    assert.equal(reopened.hasEvent(oldEvent.event_id), false);
   } finally {
     reopened.close();
   }
@@ -1574,7 +1583,6 @@ test("raw-log coordinator setup failures do not enter the callback", () => {
 });
 
 test("constructor replay leaves an interleaved raw append visible to the next opener", () => {
-  // Seed the index, then inject an append while it catches up to an earlier raw append.
   const home = tempHome();
   const rawLogPath = path.join(home, "events.jsonl");
   const initial = createStorage({ home });
@@ -1632,6 +1640,55 @@ test("constructor replay leaves an interleaved raw append visible to the next op
   assert.equal(reopened.health().index_synchronized, true);
   assert.equal(reopened.hasEvent(interleaved.event_id), true);
   reopened.close();
+});
+
+test("active replay cannot restore raw events deleted by concurrent retention", () => {
+  const home = tempHome();
+  fs.writeFileSync(path.join(home, ".env"), "CODEX_LCM_RETENTION_DAYS=30\n", { mode: 0o600 });
+  const config = loadConfig({ home });
+  const event = (sessionId: string, timestamp: string) => normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: sessionId, prompt: sessionId }),
+    env: {},
+    now: () => new Date(timestamp),
+  });
+  const first = event("expired-before-replay", "2026-06-01T00:00:00.000Z");
+  const missed = event("expired-during-replay", "2026-06-01T01:00:00.000Z");
+  const retained = event("still-retained", "2026-08-06T00:00:00.000Z");
+  const initial = createStorage({ config });
+  initial.ingest(first);
+  initial.close();
+  appendRawEvents(config.rawLogPath, [missed]);
+
+  const originalExec = DatabaseSync.prototype.exec;
+  let expired = 0;
+  DatabaseSync.prototype.exec = function (sql) {
+    const stack = new Error().stack;
+    if (sql === "BEGIN IMMEDIATE" && stack?.includes("replayActiveRawLogToIndex") && !stack.includes("withRawLogLock")) {
+      DatabaseSync.prototype.exec = originalExec;
+      appendSegmentedEvents(config, [retained], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+      createStorage({ config }).close();
+      expired = runMaintenanceOnce(config, { now: () => new Date(retained.timestamp) }).expired;
+    }
+    return originalExec.call(this, sql);
+  };
+
+  try {
+    const reopened = createStorage({ config });
+    try {
+      assert.equal(expired, 1);
+      assert.deepEqual(Array.from(readAllRawEvents(config), ({ event_id }) => event_id), [retained.event_id]);
+      assert.equal(reopened.hasEvent(first.event_id), false);
+      assert.equal(reopened.hasEvent(missed.event_id), false);
+      assert.equal(reopened.hasEvent(retained.event_id), true);
+      assert.equal(reopened.health().index_synchronized, true);
+      assert.equal(reopened.getSessionMemorySummary(first.session_id)?.session_id, first.session_id);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    DatabaseSync.prototype.exec = originalExec;
+  }
 });
 
 test("raw-log workers with the same PID do not clear each other's active lock", async () => {

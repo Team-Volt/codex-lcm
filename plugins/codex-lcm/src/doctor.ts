@@ -60,8 +60,8 @@ export function buildDoctorReport(args: {
       args.health.event_count > 0,
       args.health.index_available
         ? `${args.health.event_count} events are indexed.`
-        : `${args.health.event_count} events are present in the active raw log.`,
-      args.health.index_available ? "No LCM events are indexed yet." : "No events are present in the active raw log.",
+        : `${args.health.event_count} events are present in the raw log.`,
+      args.health.index_available ? "No LCM events are indexed yet." : "No events are present in the raw log.",
       "Start a new Codex session after installing hooks, or run `codex-lcm import-codex-sessions` to backfill existing sessions.",
     ),
     summaryIndexCheck(args.health),

@@ -8,7 +8,7 @@ import { loadConfig } from "../src/config.ts";
 import { importCodexSessions } from "../src/codex-import.ts";
 import type { DoctorReport } from "../src/doctor.ts";
 import { normalizeHookEvent } from "../src/events.ts";
-import { appendSegmentedEvents } from "../src/raw-log.ts";
+import { appendSegmentedEvents, segmentedRawLogState } from "../src/raw-log.ts";
 import { createStorage } from "../src/storage.ts";
 import { assertCliOk, readJsonl, runCli, runMcp, tempHome } from "./helpers.ts";
 
@@ -60,6 +60,25 @@ test("maintenance leaves durable unindexed events eligible for replay", () => {
   assert.deepEqual(JSON.parse(maintenance.stdout).errors, []);
 
   hook("followup", "normal hook capture after maintenance");
+  assert.deepEqual(grep(), ["missed"]);
+});
+
+test("doctor rechecks legacy markers that maintenance could stamp before replay", () => {
+  const { doctor, grep, hook, lcmHome } = missedIndexFixture();
+  const config = loadConfig({ home: lcmHome });
+  const db = new DatabaseSync(config.indexPath);
+  try {
+    db.prepare("DELETE FROM index_metadata WHERE key = 'raw_log_index_state_v2'").run();
+    db.prepare("INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('raw_log_index_state_v1', ?1)")
+      .run(JSON.stringify(segmentedRawLogState(config)));
+  } finally {
+    db.close();
+  }
+
+  assert.equal(doctor().health.index_synchronized, false);
+  assert.deepEqual(grep(), []);
+  hook("followup", "capture after upgrade");
+  assert.equal(doctor().health.index_synchronized, true);
   assert.deepEqual(grep(), ["missed"]);
 });
 

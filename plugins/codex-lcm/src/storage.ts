@@ -44,6 +44,8 @@ import {
   currentRawLogState,
   emptyCleanupReport,
   indexedActiveEventsMatch,
+  indexedEventMatches,
+  legacyRawLogIsIndexed,
   indexedActiveLogIsAppendOnly,
   indexedRawLogState as readIndexedRawLogState,
   indexEventInTransaction as indexStoredEventInTransaction,
@@ -382,11 +384,14 @@ export class LcmStorage {
       this.indexError = undefined;
       return;
     }
-    if (indexedActiveLogIsAppendOnly(this.db, this.rawLogState())
+    const state = this.rawLogState();
+    if (indexedActiveLogIsAppendOnly(this.db, state)
       && this.replayActiveRawLogToIndex() !== "replace") return;
-    if (this.replayFromRawStream("replace") === "malformed") {
-      this.replayFromRawStream("append");
-    }
+    let replay = this.replayFromRawStream(
+      !this.indexedRawLogState() && legacyRawLogIsIndexed(this.db, state) ? "verify" : "replace",
+    );
+    if (replay === "replace") replay = this.replayFromRawStream("replace");
+    if (replay === "malformed") this.replayFromRawStream("append");
   }
 
   private replayActiveRawLogToIndex(): "replace" | void {
@@ -399,6 +404,10 @@ export class LcmStorage {
     const touchedSessions = new Set<string>();
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (!this.rawLogStateMatches(snapshot.state)) {
+        this.db.exec("ROLLBACK");
+        return;
+      }
       const verifyAppend = malformedLineCount === 0
         && indexedActiveLogIsAppendOnly(this.db, snapshot.state)
         && this.rawLogCanBeSynchronized(snapshot.state);
@@ -424,31 +433,51 @@ export class LcmStorage {
     }
   }
 
-  private replayFromRawStream(mode: "replace" | "append"): "malformed" | void {
+  private replayFromRawStream(mode: "replace" | "append" | "verify"): "malformed" | "replace" | void {
     if (!this.db) return;
     const state = withRawLogLock(this.config.rawLogPath, () => this.rawLogState());
     let malformedLineCount = 0;
     const touchedSessions = new Set<string>();
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const canMarkSynchronized = mode !== "append";
+      if (!this.rawLogStateMatches(state) || (canMarkSynchronized && this.rawLogIsIndexed())) {
+        this.db.exec("ROLLBACK");
+        return;
+      }
       if (mode === "replace") this.clearDerivedIndex();
+      const indexedEvent = mode === "verify"
+        ? this.db.prepare("SELECT segment_id, raw_offset, raw_length, raw_json FROM events WHERE event_id = ?1")
+        : undefined;
+      let eventCount = 0;
       for (const located of readAllLocatedRawEvents(this.config, () => { malformedLineCount += 1; })) {
+        eventCount += 1;
+        const existing = indexedEvent?.get(located.event.event_id);
+        if (existing) {
+          if (indexedEventMatches(existing, located)) continue;
+          this.db.exec("ROLLBACK");
+          return "replace";
+        }
         const result = this.indexEventInTransaction(located.event, { rebuildSummary: false }, located.location);
         if (result.summaryTouched) touchedSessions.add(located.event.session_id);
       }
       this.reportMalformedRawLines(malformedLineCount);
-      if (mode === "replace" && malformedLineCount > 0) {
+      if (canMarkSynchronized && malformedLineCount > 0) {
         this.db.exec("ROLLBACK");
         return "malformed";
       }
+      if (indexedEvent && this.db.prepare("SELECT COUNT(*) AS count FROM events").get()?.count !== eventCount) {
+        this.db.exec("ROLLBACK");
+        return "replace";
+      }
       this.rebuildTouchedSummarySessions(touchedSessions);
-      if (mode === "replace" && !this.rawLogCanBeSynchronized(state)) {
+      if (canMarkSynchronized && !this.rawLogCanBeSynchronized(state)) {
         this.db.exec("ROLLBACK");
         return;
       }
-      if (mode === "replace") this.recordRawLogState(state);
+      if (canMarkSynchronized) this.recordRawLogState(state);
       this.db.exec("COMMIT");
-      if (mode === "replace") this.indexError = undefined;
+      if (canMarkSynchronized) this.indexError = undefined;
     } catch (error) {
       const rollback = rollbackPreservingError(this.db, error);
       const message = error instanceof Error ? error.message : String(error);
@@ -461,7 +490,11 @@ export class LcmStorage {
   private rawLogCanBeSynchronized(state: RawLogState): boolean {
     const migration = readManifest(this.config.manifestPath).migration;
     return (migration === undefined || (migration.complete && migration.error === undefined))
-      && JSON.stringify(state) === JSON.stringify(this.rawLogState());
+      && this.rawLogStateMatches(state);
+  }
+
+  private rawLogStateMatches(state: RawLogState): boolean {
+    return JSON.stringify(state) === JSON.stringify(this.rawLogState());
   }
 
   private reportMalformedRawLines(count: number): void {
