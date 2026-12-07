@@ -93,6 +93,75 @@ test("import-codex-sessions ingests existing Codex JSONL sessions idempotently",
   assert.match(search.stdout, /import fixture assistant result/u);
 });
 
+test("Codex transcript import preserves searchable sanitized overflow across retries", () => {
+  const sourceDir = tempHome("codex-lcm-overflow-source-");
+  const home = tempHome("codex-lcm-overflow-import-");
+  const source = path.join(sourceDir, "session.jsonl");
+  const sessionId = "import-overflow-session";
+  const marker = "rhodonitequartzoverflow";
+  const syntheticSecret = "example-credential-that-must-be-removed";
+  const rows = [
+    {
+      timestamp: "2026-06-09T12:00:00Z",
+      type: "session_meta",
+      payload: { id: sessionId, cwd: "/tmp/overflow-import" },
+    },
+    {
+      timestamp: "2026-06-09T12:00:01Z",
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "call-overflow",
+        output: `${"fixture output ".repeat(5000)}${marker} token=${syntheticSecret}`,
+      },
+    },
+  ];
+  fs.writeFileSync(source, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  const env = { CODEX_LCM_HOME: home };
+  const importArgs = ["import-codex-sessions", "--from", source, "--json"];
+  const search = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "lcm_grep", arguments: { query: marker, contentScope: "overflow" } },
+  };
+
+  try {
+    const dryRun = runCli([...importArgs, "--dry-run"], { env });
+    assertCliOk(dryRun);
+    assert.equal(JSON.parse(dryRun.stdout).events_importable, 2);
+    assert.deepEqual(fs.readdirSync(home), []);
+
+    const first = runCli(importArgs, { env });
+    assertCliOk(first);
+    assert.equal(JSON.parse(first.stdout).events_imported, 2);
+    assert.deepEqual(JSON.parse(first.stdout).errors, []);
+    const [found] = runMcp([search], env);
+    const matches = found.result.structuredContent.overflow_matches;
+    assert.equal(matches.length, 1, "expected the imported tool result tail in overflow search");
+    const match = matches[0];
+    assert.equal(match.session_id, sessionId);
+    assert.match(match.snippet, new RegExp(marker, "u"));
+    assert.doesNotMatch(match.snippet, new RegExp(syntheticSecret, "u"));
+
+    const overflowDir = path.join(home, "overflow");
+    const files = fs.readdirSync(overflowDir);
+    assert.equal(files.length, 1);
+    fs.unlinkSync(path.join(overflowDir, files[0]));
+
+    const retry = runCli(importArgs, { env });
+    assertCliOk(retry);
+    assert.equal(JSON.parse(retry.stdout).events_imported, 0);
+    assert.equal(JSON.parse(retry.stdout).events_skipped_duplicate, 2);
+    assert.deepEqual(fs.readdirSync(overflowDir), files);
+    const [restored] = runMcp([search], env);
+    assert.deepEqual(restored.result.structuredContent.overflow_matches, matches);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(sourceDir, { recursive: true, force: true });
+  }
+});
+
 test("import-codex-sessions progress writes to stderr without corrupting JSON stdout", () => {
   const source = writeCodexSessionFixture();
   const lcmHome = tempHome("codex-lcm-import-progress-");
