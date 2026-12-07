@@ -857,7 +857,7 @@ test("writable storage preserves indexed rows and replays valid events when raw 
     rawInput: JSON.stringify({
       session_id: "partial-indexed-session",
       cwd: "/tmp/partial-indexed",
-      prompt: "keep this usable indexed evidence",
+      prompt: `keep this usable indexed evidence ${"seed ".repeat(50)}`,
     }),
     env: {},
     now: () => new Date("2026-06-09T12:00:00.000Z"),
@@ -880,11 +880,13 @@ test("writable storage preserves indexed rows and replays valid events when raw 
     `${JSON.stringify(rawOnly)}\n{"event_id":"partial`,
     { mode: 0o600 },
   );
+  assert.ok(fs.statSync(path.join(home, "events.jsonl")).size < Buffer.byteLength(`${JSON.stringify(indexedOnly)}\n`));
 
   const reopened = createStorage({ home });
   const health = reopened.health();
 
   assert.equal(health.event_count, 2);
+  assert.equal(health.index_synchronized, false);
   assert.match(health.index_error ?? "", /malformed|partial/iu);
   assert.deepEqual(reopened.searchSessions({ query: "usable indexed evidence", limit: 5 }).map((match) => match.session_id), [
     "partial-indexed-session",
@@ -975,7 +977,11 @@ test("writable storage repairs same-count raw and SQLite event ID mismatches", (
   });
   const rawOnly = normalizeHookEvent({
     hookEvent: "UserPromptSubmit",
-    rawInput: JSON.stringify({ session_id: "raw-only", cwd: "/tmp/raw-only", prompt: "raw only replacement prompt" }),
+    rawInput: JSON.stringify({
+      session_id: "raw-only",
+      cwd: "/tmp/raw-only",
+      prompt: `raw only replacement prompt ${"replacement ".repeat(20)}`,
+    }),
     env: {},
     now: () => new Date("2026-06-09T12:00:01.000Z"),
   });
@@ -987,6 +993,7 @@ test("writable storage repairs same-count raw and SQLite event ID mismatches", (
   const reopened = createStorage({ home });
 
   assert.equal(reopened.health().event_count, 1);
+  assert.equal(reopened.health().index_synchronized, true);
   assert.deepEqual(reopened.searchSessions({ query: "replacement", limit: 5 }).map((match) => match.session_id), ["raw-only"]);
   assert.deepEqual(reopened.searchSessions({ query: "stale", limit: 5 }).map((match) => match.session_id), []);
 
@@ -1542,9 +1549,17 @@ test("raw-log coordinator setup failures do not enter the callback", () => {
 });
 
 test("constructor replay leaves an interleaved raw append visible to the next opener", () => {
-  // Given: one raw event and an append injected after replay takes its snapshot.
+  // Seed the index, then inject an append while it catches up to an earlier raw append.
   const home = tempHome();
   const rawLogPath = path.join(home, "events.jsonl");
+  const initial = createStorage({ home });
+  initial.ingest(normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "already-indexed", cwd: "/tmp/replay-race", prompt: "already indexed" }),
+    env: {},
+    now,
+  }));
+  initial.close();
   const seed = normalizeHookEvent({
     hookEvent: "UserPromptSubmit",
     rawInput: JSON.stringify({ session_id: "replay-seed", cwd: "/tmp/replay-race", prompt: "seed" }),
@@ -1574,15 +1589,22 @@ test("constructor replay leaves an interleaved raw append visible to the next op
   // When: the first opener completes replay, then a second opener checks the persisted state.
   try {
     const first = createStorage({ home });
-    first.close();
+    try {
+      assert.equal(first.hasEvent(seed.event_id), true);
+      assert.equal(first.hasEvent(interleaved.event_id), false);
+      assert.equal(first.health().index_synchronized, false);
+    } finally {
+      first.close();
+    }
   } finally {
     prototype.indexEventInTransaction = originalIndexEventInTransaction;
   }
   const reopened = createStorage({ home });
 
   // Then: the append that raced replay is present in both authority and index.
-  assert.equal(Array.from(readAllRawEvents(loadConfig({ home }))).length, 2);
-  assert.equal(reopened.health().event_count, 2);
+  assert.equal(Array.from(readAllRawEvents(loadConfig({ home }))).length, 3);
+  assert.equal(reopened.health().event_count, 3);
+  assert.equal(reopened.health().index_synchronized, true);
   assert.equal(reopened.hasEvent(interleaved.event_id), true);
   reopened.close();
 });

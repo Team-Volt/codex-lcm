@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { loadConfig } from "../src/config.ts";
 import { importCodexSessions } from "../src/codex-import.ts";
+import type { DoctorReport } from "../src/doctor.ts";
 import { normalizeHookEvent } from "../src/events.ts";
 import { appendSegmentedEvents } from "../src/raw-log.ts";
 import { createStorage } from "../src/storage.ts";
-import { assertCliOk, runCli, runMcp, tempHome } from "./helpers.ts";
+import { assertCliOk, readJsonl, runCli, runMcp, tempHome } from "./helpers.ts";
 
 test("doctor reports actionable recommendations for an unwired empty install", () => {
   const codexHome = tempHome("codex-home-");
@@ -27,6 +29,81 @@ test("doctor reports actionable recommendations for an unwired empty install", (
   assert.equal(report.recommendations.some((text: string) => text.includes("codex plugin add codex-lcm@codex-lcm")), true);
   assert.equal(report.recommendations.some((text: string) => text.includes("import-codex-sessions")), true);
 });
+
+test("doctor warns about durable unindexed events until a later hook repairs the index", () => {
+  const { doctor, grep, hook, lcmHome } = missedIndexFixture();
+
+  assert.equal(readJsonl(path.join(lcmHome, "events.jsonl")).length, 2);
+  assert.deepEqual(grep(), []);
+  const stale = doctor();
+  assert.equal(stale.status, "warn");
+  assert.equal(stale.health.index_available, true);
+  assert.equal(stale.health.index_synchronized, false);
+  assert.equal(stale.health.event_count, 1);
+  assert.equal(stale.checks.find((check) => check.id === "storage-index")?.status, "ok");
+  assert.equal(stale.checks.find((check) => check.id === "index-freshness")?.status, "warn");
+  assert.deepEqual(grep(), []);
+
+  hook("followup", "normal hook capture after recovery");
+  const recovered = doctor();
+  assert.equal(recovered.status, "ok");
+  assert.equal(recovered.health.index_synchronized, true);
+  assert.equal(recovered.health.event_count, 3);
+  assert.deepEqual(grep(), ["missed"]);
+  assert.equal(readJsonl(path.join(lcmHome, "events.jsonl")).length, 3);
+});
+
+test("maintenance leaves durable unindexed events eligible for replay", () => {
+  const { env, grep, hook } = missedIndexFixture();
+  const maintenance = runCli(["maintain", "--once"], { env });
+  assertCliOk(maintenance);
+  assert.deepEqual(JSON.parse(maintenance.stdout).errors, []);
+
+  hook("followup", "normal hook capture after maintenance");
+  assert.deepEqual(grep(), ["missed"]);
+});
+
+function missedIndexFixture() {
+  const codexHome = tempHome("codex-home-");
+  const lcmHome = tempHome("codex-lcm-home-");
+  const env = { CODEX_LCM_HOME: lcmHome, CODEX_LCM_MAINTENANCE_WORKER: "1" };
+  fs.writeFileSync(path.join(codexHome, "config.toml"), '[plugins."codex-lcm@codex-lcm"]\nenabled = true\n');
+  function hook(sessionId: string, prompt: string): void {
+    assertCliOk(runCli(["hook", "UserPromptSubmit"], {
+      input: JSON.stringify({ session_id: sessionId, cwd: lcmHome, prompt }),
+      env,
+    }));
+  }
+  function doctor(): DoctorReport {
+    const result = runCli(["doctor", "--codex-home", codexHome, "--json"], { env });
+    assertCliOk(result);
+    return JSON.parse(result.stdout);
+  }
+  function grep(): string[] {
+    const [response] = runMcp([{
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "lcm_grep", arguments: { query: "durablebeacon" } },
+    }], env);
+    return response.result.structuredContent.matches.map((match: { session_id: string }) => match.session_id);
+  }
+  hook("seed", "normal hook capture");
+  assert.equal(doctor().status, "ok");
+  const db = new DatabaseSync(path.join(lcmHome, "index.sqlite"));
+  try {
+    db.exec(`
+      CREATE TRIGGER fail_index_insert BEFORE INSERT ON events
+      WHEN NEW.session_id = 'missed'
+      BEGIN SELECT RAISE(ABORT, 'forced indexing failure'); END;
+    `);
+    hook("missed", "durablebeacon");
+  } finally {
+    db.exec("DROP TRIGGER IF EXISTS fail_index_insert");
+    db.close();
+  }
+  return { doctor, env, grep, hook, lcmHome };
+}
 
 test("import-codex-sessions dry-run counts importable records without writing storage", () => {
   const source = writeCodexSessionFixture();
