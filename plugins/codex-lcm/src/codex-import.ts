@@ -3,8 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
-import { codexRecordToEvent, type ImportState, rolloutSessionIdFromFile } from "./codex-record.ts";
-import { type NormalizedEvent } from "./events.ts";
+import { codexRecordToEventInput, type ImportState, rolloutSessionIdFromFile } from "./codex-record.ts";
+import { normalizeHookEvent, type NormalizedEvent, type NormalizeHookEventArgs } from "./events.ts";
+import { acquireMaintenanceLock } from "./maintenance.ts";
+import { shouldStoreEventOverflow, storeEventOverflow } from "./overflow.ts";
 import {
   classifySessionFile,
   createSessionSourceClassifier,
@@ -13,6 +15,8 @@ import {
   type SessionSourceKind,
 } from "./session-source.ts";
 import { type LcmStorage } from "./storage.ts";
+
+type ImportableRecord = { event: NormalizedEvent; input: NormalizeHookEventArgs };
 
 export type ImportCodexSessionsOptions = {
   from?: string;
@@ -73,6 +77,7 @@ export async function importCodexSessions(
   const pendingEvents: NormalizedEvent[] = [];
   const touchedSessions = new Set<string>();
   let lastProgressRecordCount = 0;
+  let releaseMaintenanceLock: (() => void) | undefined;
 
   const updateTiming = () => {
     report.duration_ms = Math.max(0, Date.now() - startedAt);
@@ -87,9 +92,16 @@ export async function importCodexSessions(
     options.progress(report);
     lastProgressRecordCount = report.records_read;
   };
+  const releaseOverflowBatch = () => {
+    const release = releaseMaintenanceLock;
+    releaseMaintenanceLock = undefined;
+    release?.();
+  };
   const flushBatch = () => {
     if (pendingEvents.length === 0) return;
-    const result = storage.ingestMany(pendingEvents.splice(0, pendingEvents.length), { rebuildSummaries: false });
+    const batch = pendingEvents.splice(0, pendingEvents.length);
+    const result = storage.ingestMany(batch, { rebuildSummaries: false });
+    releaseOverflowBatch();
     report.events_imported += result.imported;
     report.events_skipped_duplicate += result.skippedDuplicate;
     for (const sessionId of result.touchedSessions) touchedSessions.add(sessionId);
@@ -123,27 +135,38 @@ export async function importCodexSessions(
       }
     }
   }
-  for (const file of files) {
-    const classifier = strict ? undefined : createSessionSourceClassifier(file);
-    report.files_scanned += 1;
-    await importFile(file, report, {
-      classifier,
-      onImportableEvent: (event) => {
-        if (options.dryRun) {
-          if (storage.hasEvent(event.event_id)) {
-            report.events_skipped_duplicate += 1;
+  try {
+    for (const file of files) {
+      const classifier = strict ? undefined : createSessionSourceClassifier(file);
+      report.files_scanned += 1;
+      await importFile(file, report, {
+        classifier,
+        onImportableEvent: ({ event, input }) => {
+          if (options.dryRun) {
+            if (storage.hasEvent(event.event_id)) {
+              report.events_skipped_duplicate += 1;
+            }
+            return;
           }
-          return;
-        }
-        pendingEvents.push(event);
-        if (pendingEvents.length >= batchSize) flushBatch();
-      },
-      onProgress: emitProgress,
-    });
-    if (classifier) countClassification(classifier.result());
+          if (shouldStoreEventOverflow(storage.config, event)) {
+            releaseMaintenanceLock ??= acquireMaintenanceLock(storage.config, 5_000);
+            if (!releaseMaintenanceLock) throw new Error("Storage maintenance is running. Retry the import.");
+            if (!storage.hasEvent(event.event_id, { withoutOverflow: true })) {
+              storeEventOverflow(storage.config, event, input);
+            }
+          }
+          pendingEvents.push(event);
+          if (pendingEvents.length >= batchSize) flushBatch();
+        },
+        onProgress: emitProgress,
+      });
+      if (classifier) countClassification(classifier.result());
+    }
+    if (!options.dryRun) flushBatch();
+    if (!options.dryRun) storage.rebuildSessionMemorySummaries(touchedSessions);
+  } finally {
+    releaseOverflowBatch();
   }
-  if (!options.dryRun) flushBatch();
-  if (!options.dryRun) storage.rebuildSessionMemorySummaries(touchedSessions);
   updateTiming();
   emitProgress(true);
   return report;
@@ -154,7 +177,7 @@ async function importFile(
   report: ImportCodexSessionsReport,
   options: {
     classifier?: ReturnType<typeof createSessionSourceClassifier>;
-    onImportableEvent: (event: NormalizedEvent) => void;
+    onImportableEvent: (candidate: ImportableRecord) => void;
     onProgress: () => void;
   },
 ): Promise<void> {
@@ -168,7 +191,7 @@ async function importFile(
       lineNumber += 1;
       if (line.trim().length === 0) continue;
       report.records_read += 1;
-      let event: NormalizedEvent | undefined;
+      let candidate: ImportableRecord | undefined;
       try {
         let parsed: unknown;
         try {
@@ -179,20 +202,21 @@ async function importFile(
         }
         options.classifier?.observe(parsed);
         if (!isRecord(parsed)) throw new Error("record is not an object");
-        event = codexRecordToEvent(parsed, file, state);
+        const eventInput = codexRecordToEventInput(parsed, file, state);
+        if (eventInput) candidate = { input: eventInput, event: normalizeHookEvent(eventInput) };
       } catch (error) {
         report.records_skipped += 1;
         report.errors.push({ file, line: lineNumber, message: error instanceof Error ? error.message : String(error) });
         options.onProgress();
         continue;
       }
-      if (!event || (rolloutSessionId && event.session_id !== rolloutSessionId)) {
+      if (!candidate || (rolloutSessionId && candidate.event.session_id !== rolloutSessionId)) {
         report.records_skipped += 1;
         options.onProgress();
         continue;
       }
       report.events_importable += 1;
-      options.onImportableEvent(event);
+      options.onImportableEvent(candidate);
       options.onProgress();
     }
   } catch (error) {

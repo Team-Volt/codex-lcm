@@ -35,8 +35,8 @@ export type IndexEventResult = { readonly inserted: boolean; readonly summaryTou
 export type RawEventIdCache = {
   readonly state: RawLogState;
   readonly eventIds: Set<string>;
+  readonly overflowEventIds: Set<string>;
 };
-type RawEventIdRead = { readonly eventIds: Set<string>; readonly cache: RawEventIdCache };
 export type CleanupInspection = {
   readonly databaseBytesBefore: number;
   readonly eventFtsRowsBefore: number;
@@ -66,13 +66,17 @@ export function rollbackPreservingError(db: DatabaseSync | undefined, original: 
   }
 }
 
-export function readCachedRawEventIds(config: LcmConfig, cache: RawEventIdCache | undefined): RawEventIdRead {
+export function readCachedRawEventIds(config: LcmConfig, cache: RawEventIdCache | undefined): RawEventIdCache {
   const state = currentRawLogState(config);
-  if (cache && JSON.stringify(cache.state) === JSON.stringify(state)) {
-    return { eventIds: cache.eventIds, cache };
+  if (cache && JSON.stringify(cache.state) === JSON.stringify(state)) return cache;
+
+  const eventIds = new Set<string>();
+  const overflowEventIds = new Set<string>();
+  for (const event of readAllRawEvents(config)) {
+    eventIds.add(event.event_id);
+    if (overflowReferenceFromEvent(event)) overflowEventIds.add(event.event_id);
   }
-  const eventIds = new Set(Array.from(readAllRawEvents(config), (event) => event.event_id));
-  return { eventIds, cache: { state, eventIds } };
+  return { state, eventIds, overflowEventIds };
 }
 
 export function emptyCleanupReport(indexPath: string): IndexCleanupReport {

@@ -7,7 +7,7 @@ import {
   isSyntheticContextText,
   type MessageFingerprintState,
 } from "./codex-message.ts";
-import { normalizeHookEvent, type NormalizedEvent } from "./events.ts";
+import type { NormalizeHookEventArgs } from "./events.ts";
 
 export type ImportState = MessageFingerprintState & {
   cwd?: string;
@@ -17,11 +17,11 @@ export type ImportState = MessageFingerprintState & {
   reasoningEffort?: string;
 };
 
-export function codexRecordToEvent(
+export function codexRecordToEventInput(
   record: Record<string, unknown>,
   file: string,
   state: ImportState,
-): NormalizedEvent | undefined {
+): NormalizeHookEventArgs | undefined {
   const payload = isRecord(record.payload) ? record.payload : {};
   const type = stringValue(record.type);
   const timestamp = stringValue(record.timestamp) || stringValue(payload.timestamp) || new Date(0).toISOString();
@@ -38,7 +38,7 @@ export function codexRecordToEvent(
     }
     state.sessionId = sessionId || state.sessionId || sessionIdFromFile(file);
     state.cwd = stringValue(payload.cwd) || state.cwd || "";
-    return normalizeImportEvent({
+    return importEventInput({
       hookEvent: "SessionStart",
       timestamp,
       sessionId: state.sessionId,
@@ -63,7 +63,7 @@ export function codexRecordToEvent(
     state.model = stringValue(payload.model) || state.model;
     state.reasoningEffort = stringValue(payload.effort) || stringValue(payload.reasoning_effort) || state.reasoningEffort;
     if (!state.model && !state.reasoningEffort) return undefined;
-    return normalizeImportEvent({
+    return importEventInput({
       hookEvent: "TurnContext",
       timestamp,
       sessionId: state.sessionId || sessionIdFromFile(file),
@@ -79,7 +79,7 @@ export function codexRecordToEvent(
   if (type === "compacted") {
     const summary = stringValue(payload.message);
     if (!summary) return undefined;
-    return normalizeImportEvent({
+    return importEventInput({
       hookEvent: "PostCompact",
       timestamp,
       sessionId: state.sessionId || sessionIdFromFile(file),
@@ -98,7 +98,7 @@ export function codexRecordToEvent(
     if (eventType === "token_count" && isRecord(payload.info)) {
       const usage = isRecord(payload.info.total_token_usage) ? payload.info.total_token_usage : undefined;
       if (!usage) return undefined;
-      return normalizeImportEvent({
+      return importEventInput({
         hookEvent: "TokenCount",
         timestamp,
         sessionId: state.sessionId || sessionIdFromFile(file),
@@ -127,7 +127,7 @@ export function codexRecordToEvent(
     const text = stringValue(sourceText) || "";
     if (!role || text.length === 0 || isSyntheticContextText(text)) return undefined;
     if (isCrossShapeMessageDuplicate(state, "event_msg", role, sourceText)) return undefined;
-    return normalizeImportEvent({
+    return importEventInput({
       hookEvent: role === "user" ? "UserPromptSubmit" : "Stop",
       timestamp,
       sessionId: state.sessionId || sessionIdFromFile(file),
@@ -154,7 +154,7 @@ export function codexRecordToEvent(
     if (text.length === 0 || isSyntheticContextText(text)) return undefined;
     if (role === "user") {
       if (isCrossShapeMessageDuplicate(state, "response_item", "user", sourceText)) return undefined;
-      return normalizeImportEvent({
+      return importEventInput({
         hookEvent: "UserPromptSubmit",
         timestamp,
         sessionId: state.sessionId || sessionIdFromFile(file),
@@ -165,7 +165,7 @@ export function codexRecordToEvent(
     }
     if (role === "assistant") {
       if (isCrossShapeMessageDuplicate(state, "response_item", "assistant", sourceText)) return undefined;
-      return normalizeImportEvent({
+      return importEventInput({
         hookEvent: "Stop",
         timestamp,
         sessionId: state.sessionId || sessionIdFromFile(file),
@@ -182,7 +182,7 @@ export function codexRecordToEvent(
     const text = contentText(item.content);
     if (text.length === 0 || isSyntheticContextText(text)) return undefined;
     if (isCrossShapeMessageDuplicate(state, "response_item", "assistant", sourceText)) return undefined;
-    return normalizeImportEvent({
+    return importEventInput({
       hookEvent: "Stop",
       timestamp,
       sessionId: state.sessionId || sessionIdFromFile(file),
@@ -204,7 +204,7 @@ export function codexRecordToEvent(
   ) {
     const toolName = stringValue(item.name) || (itemType === "web_search_call" ? "web_search" : itemType);
     const toolUseId = stringValue(item.call_id) || stringValue(item.id);
-    return normalizeImportEvent({
+    return importEventInput({
       hookEvent: "PreToolUse",
       timestamp,
       sessionId: state.sessionId || sessionIdFromFile(file),
@@ -224,7 +224,7 @@ export function codexRecordToEvent(
     itemType === "tool_search_output" ||
     itemType === "custom_tool_call_output"
   ) {
-    return normalizeImportEvent({
+    return importEventInput({
       hookEvent: "PostToolUse",
       timestamp,
       sessionId: state.sessionId || sessionIdFromFile(file),
@@ -240,15 +240,15 @@ export function codexRecordToEvent(
   return undefined;
 }
 
-function normalizeImportEvent(args: {
+function importEventInput(args: {
   hookEvent: string;
   timestamp: string;
   sessionId: string;
   cwd: string;
   payload: Record<string, unknown>;
   state: ImportState;
-}): NormalizedEvent {
-  return normalizeHookEvent({
+}): NormalizeHookEventArgs {
+  return {
     hookEvent: args.hookEvent,
     rawInput: JSON.stringify({
       ...args.payload,
@@ -261,7 +261,7 @@ function normalizeImportEvent(args: {
       repoRoot: args.state.repoRoot,
       gitBranch: args.state.gitBranch,
     },
-  });
+  };
 }
 
 function basePayload(

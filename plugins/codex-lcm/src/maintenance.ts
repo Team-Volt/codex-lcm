@@ -106,21 +106,26 @@ export function migrationInProgress(config: LcmConfig): boolean {
   return readManifest(config.manifestPath).migration?.complete === false;
 }
 
+export function acquireMaintenanceLock(config: LcmConfig, timeout = 0): (() => void) | undefined {
+  fs.mkdirSync(config.home, { recursive: true, mode: 0o700 });
+  const coordinator = new DatabaseSync(config.maintenancePath, { timeout });
+  try {
+    fs.chmodSync(config.maintenancePath, 0o600);
+    coordinator.exec("BEGIN IMMEDIATE");
+    return () => coordinator.close();
+  } catch (error) {
+    coordinator.close();
+    if (error instanceof Error && Reflect.get(error, "errcode") === 5) return undefined;
+    throw error;
+  }
+}
+
 export function runMaintenanceOnce(config: LcmConfig, options: MaintenanceOptions = {}): MaintenanceReport {
   const empty = { migrated: 0, compressed: 0, expired: 0, cleared: 0, quarantined: 0, errors: [] } satisfies MaintenanceReport;
   if (!fs.existsSync(config.manifestPath)) return empty;
-  fs.mkdirSync(config.home, { recursive: true, mode: 0o700 });
-  const coordinator = new DatabaseSync(config.maintenancePath, { timeout: 0 });
-  let locked = false;
+  const release = acquireMaintenanceLock(config);
+  if (!release) return empty;
   try {
-    fs.chmodSync(config.maintenancePath, 0o600);
-    try {
-      coordinator.exec("BEGIN IMMEDIATE");
-      locked = true;
-    } catch (error) {
-      if (error instanceof Error && Reflect.get(error, "errcode") === 5) return empty;
-      throw error;
-    }
     const migration = migrateLegacy(config, options);
     if (migrationInProgress(config) || migration.errors.length > 0) return migration;
     const segments = maintainSegments(config, options.now ?? (() => new Date()));
@@ -133,8 +138,7 @@ export function runMaintenanceOnce(config: LcmConfig, options: MaintenanceOption
       errors: segments.errors,
     };
   } finally {
-    if (locked) coordinator.exec("ROLLBACK");
-    coordinator.close();
+    release();
   }
 }
 

@@ -149,13 +149,16 @@ export class LcmStorage {
     this.db?.close();
   }
 
-  hasEvent(eventId: string): boolean {
+  hasEvent(eventId: string, options: { withoutOverflow?: boolean } = {}): boolean {
     if (this.db) {
-      return this.db.prepare("SELECT 1 FROM events WHERE event_id = ?1 LIMIT 1").get(eventId) !== undefined;
+      const query = options.withoutOverflow
+        ? "SELECT 1 FROM events WHERE event_id = ?1 AND overflow_sha256 IS NULL"
+        : "SELECT 1 FROM events WHERE event_id = ?1 LIMIT 1";
+      return this.db.prepare(query).get(eventId) !== undefined;
     }
-    const result = readCachedRawEventIds(this.config, this.rawEventIdCache);
-    this.rawEventIdCache = result.cache;
-    return result.eventIds.has(eventId);
+    const cache = readCachedRawEventIds(this.config, this.rawEventIdCache);
+    this.rawEventIdCache = cache;
+    return cache.eventIds.has(eventId) && (!options.withoutOverflow || !cache.overflowEventIds.has(eventId));
   }
 
   ingest(event: NormalizedEvent): void {

@@ -61,8 +61,12 @@ node bin/codex-lcm cleanup --apply --json
 state, and recommendations. `import-codex-sessions` imports existing Codex
 session JSONL files from `~/.codex/sessions` unless `--from PATH` is provided.
 It leaves source transcripts untouched and skips duplicate event IDs on repeated
-runs. Re-run it after upgrading to backfill parent-session links, model and
-reasoning metadata, and cumulative token usage from existing transcripts.
+runs. For imports within the 8 MiB overflow limit, truncated payloads have a
+sanitized overflow copy. To recover output omitted by an earlier import, import
+the original transcript into a fresh `CODEX_LCM_HOME`. Re-importing into the
+same home keeps the existing event and its references. Re-run the import after
+upgrading to backfill parent-session links, model and reasoning metadata, and
+cumulative token usage from existing transcripts.
 `sessions` accepts time, cwd, repository, parent-session, root-only, compact-summary,
 and cursor filters. `usage --roots-only` includes descendant session tokens, so
 root-task totals account for delegated work. `cleanup` previews a high-signal

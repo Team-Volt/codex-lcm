@@ -11,6 +11,7 @@ import {
   type HookStdout,
 } from "./host-profile.ts";
 import { queueMaintenance } from "./maintenance.ts";
+import { shouldStoreEventOverflow, storeEventOverflow } from "./overflow.ts";
 import { sha256 } from "./redact.ts";
 import { createStorage } from "./storage.ts";
 
@@ -25,35 +26,9 @@ export async function runHook(args: string[]): Promise<void> {
     : undefined;
   const toolHook = hookEvent === "PreToolUse" || hookEvent === "PostToolUse";
   const repo = toolHook ? {} : resolveGitMetadata(payloadCwd);
-  const event = normalizeHookEvent({
-    hookEvent,
-    rawInput,
-    env: process.env,
-    repo,
-  });
-  if (event.truncations.length > 0 || Buffer.byteLength(rawInput, "utf8") > config.limits.maxInputBytes) {
-    const fullEvent = normalizeHookEvent({
-      hookEvent,
-      rawInput,
-      env: process.env,
-      repo,
-      limits: {
-        maxStringBytes: config.limits.maxOverflowInputBytes,
-        maxPayloadBytes: config.limits.maxOverflowInputBytes,
-      },
-    });
-    const content = JSON.stringify(fullEvent.payload);
-    const hash = sha256(content);
-    fs.mkdirSync(config.overflowDir, { recursive: true, mode: 0o700 });
-    const overflowPath = path.join(config.overflowDir, `${hash}.json`);
-    if (!fs.existsSync(overflowPath)) fs.writeFileSync(overflowPath, content, { mode: 0o600 });
-    event.payload.overflow_ref = {
-      sha256: hash,
-      byte_count: Buffer.byteLength(rawInput, "utf8"),
-      sanitized_byte_count: Buffer.byteLength(content, "utf8"),
-      path: overflowPath,
-    };
-  }
+  const eventInput = { hookEvent, rawInput, env: process.env, repo };
+  const event = normalizeHookEvent(eventInput);
+  if (shouldStoreEventOverflow(config, event)) storeEventOverflow(config, event, eventInput);
   const storage = createStorage({ config });
   try {
     if (toolHook) {
