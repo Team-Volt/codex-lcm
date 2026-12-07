@@ -20,9 +20,10 @@ export async function runHook(args: string[]): Promise<void> {
   if (!hookEvent) throw new Error("Usage: codex-lcm hook <event>");
   const config = loadConfig();
   const rawInput = await readStdinWithLimit(config.limits.maxOverflowInputBytes);
-  const payloadCwd = extractStringField(rawInput, "cwd") ?? process.env.PWD ?? process.cwd();
+  const hookInput = parseHookInput(rawInput);
+  const payloadCwd = nonEmptyString(hookInput.cwd) ?? process.env.PWD ?? process.cwd();
   const transcriptPath = hookEvent === "SubagentStop"
-    ? extractStringField(rawInput, "agent_transcript_path")
+    ? nonEmptyString(hookInput.agent_transcript_path)
     : undefined;
   const toolHook = hookEvent === "PreToolUse" || hookEvent === "PostToolUse";
   const repo = toolHook ? {} : resolveGitMetadata(payloadCwd);
@@ -53,6 +54,7 @@ export async function runHook(args: string[]): Promise<void> {
     storage.close();
   }
   queueMaintenance(config);
+  if (hookEvent === "Stop" && hookInput.stop_hook_active === true) return;
   const stdout = postCompactRecoveryOutput({
     home: config.home,
     hookEvent: event.hook_event,
@@ -189,12 +191,15 @@ async function readStdinWithLimit(limit = DEFAULT_LIMITS.maxOverflowInputBytes):
   return Buffer.concat(chunks, bytes).toString("utf8");
 }
 
-function extractStringField(rawInput: string, key: string): string | undefined {
+function parseHookInput(rawInput: string): Record<string, unknown> {
   try {
-    const payload = JSON.parse(rawInput) as Record<string, unknown>;
-    const value = payload[key];
-    return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+    const input: unknown = JSON.parse(rawInput);
+    return isRecord(input) ? input : {};
   } catch {
-    return undefined;
+    return {};
   }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
 }
