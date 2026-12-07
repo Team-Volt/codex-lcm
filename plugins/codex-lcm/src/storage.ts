@@ -45,7 +45,6 @@ import {
   emptyCleanupReport,
   indexedActiveEventsMatch,
   indexedEventMatches,
-  legacyRawLogIsIndexed,
   indexedActiveLogIsAppendOnly,
   indexedRawLogState as readIndexedRawLogState,
   indexEventInTransaction as indexStoredEventInTransaction,
@@ -384,12 +383,9 @@ export class LcmStorage {
       this.indexError = undefined;
       return;
     }
-    const state = this.rawLogState();
-    if (indexedActiveLogIsAppendOnly(this.db, state)
+    if (indexedActiveLogIsAppendOnly(this.db, this.rawLogState())
       && this.replayActiveRawLogToIndex() !== "replace") return;
-    let replay = this.replayFromRawStream(
-      !this.indexedRawLogState() && legacyRawLogIsIndexed(this.db, state) ? "verify" : "replace",
-    );
+    let replay = this.replayFromRawStream("verify");
     if (replay === "replace") replay = this.replayFromRawStream("replace");
     if (replay === "malformed") this.replayFromRawStream("append");
   }
@@ -449,12 +445,20 @@ export class LcmStorage {
       const indexedEvent = mode === "verify"
         ? this.db.prepare("SELECT segment_id, raw_offset, raw_length, raw_json FROM events WHERE event_id = ?1")
         : undefined;
+      const updateLocator = mode === "verify" ? this.db.prepare(`
+        UPDATE events SET segment_id = ?1, raw_offset = ?2, raw_length = ?3 WHERE event_id = ?4
+      `) : undefined;
       let eventCount = 0;
       for (const located of readAllLocatedRawEvents(this.config, () => { malformedLineCount += 1; })) {
         eventCount += 1;
         const existing = indexedEvent?.get(located.event.event_id);
         if (existing) {
           if (indexedEventMatches(existing, located)) continue;
+          if (located.location && existing.raw_json === JSON.stringify(located.event)) {
+            const { segmentId, offset, length } = located.location;
+            updateLocator?.run(segmentId, offset, length, located.event.event_id);
+            continue;
+          }
           this.db.exec("ROLLBACK");
           return "replace";
         }

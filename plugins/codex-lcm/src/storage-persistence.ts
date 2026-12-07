@@ -29,7 +29,6 @@ const DELEGATION_PARENT_BACKFILL_KEY = "delegation_parent_backfilled_v1";
 const EVENT_METADATA_BACKFILL_KEY = "event_metadata_backfilled_v1";
 const EVENT_LOCATOR_METADATA_BACKFILL_KEY = "event_locator_metadata_backfilled_v1";
 const RAW_LOG_INDEX_STATE_KEY = "raw_log_index_state_v2";
-const LEGACY_RAW_LOG_INDEX_STATE_KEY = "raw_log_index_state_v1";
 export const SEARCH_INDEX_VACUUM_KEY = "search_index_vacuum_v1";
 
 export type IndexEventResult = { readonly inserted: boolean; readonly summaryTouched: boolean };
@@ -229,11 +228,6 @@ export function knownEventIds(db: DatabaseSync | undefined, rawLogPath: string, 
 export function indexedRawLogState(db: DatabaseSync): string | undefined {
   const row = recordValue(db.prepare("SELECT value FROM index_metadata WHERE key = ?1").get(RAW_LOG_INDEX_STATE_KEY));
   return typeof row.value === "string" ? row.value : undefined;
-}
-
-export function legacyRawLogIsIndexed(db: DatabaseSync, state: RawLogState): boolean {
-  const row = db.prepare("SELECT value FROM index_metadata WHERE key = ?1").get(LEGACY_RAW_LOG_INDEX_STATE_KEY);
-  return row?.value === JSON.stringify(state);
 }
 
 export function indexedActiveLogIsAppendOnly(db: DatabaseSync, current: RawLogState): boolean {

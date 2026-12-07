@@ -635,6 +635,40 @@ test("expires configured raw history while preserving session summaries", () => 
   db.close();
 });
 
+test("repair preserves the expired portion of a partially retained session summary", () => {
+  const home = tempHome();
+  const config = loadConfig({ home, env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+  const event = (sessionId: string, prompt: string, timestamp: string) => normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/retention", prompt }),
+    env: {},
+    now: () => new Date(timestamp),
+  });
+  const old = event("spanning", "archived summary evidence", "2026-06-01T00:00:00.000Z");
+  const active = event("spanning", "active summary evidence", "2026-08-06T00:00:00.000Z");
+  const missed = event("unrelated", "durable pending event", "2026-08-06T01:00:00.000Z");
+  const initial = createStorage({ config });
+  initial.ingest(old);
+  initial.close();
+  const [location] = appendSegmentedEvents(config, [active], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+  createStorage({ config }).close();
+  appendSegmentedEvents(config, [missed]);
+  assert.equal(runMaintenanceOnce(config, { now: () => new Date(missed.timestamp) }).expired, 1);
+  assert.deepEqual(readLocatedEvent(config, location), active);
+
+  const repaired = createStorage({ config });
+  try {
+    assert.equal(repaired.hasEvent(missed.event_id), true);
+    assert.equal(repaired.hasEvent(old.event_id), false);
+    assert.equal(repaired.health().index_synchronized, true);
+    assert.deepEqual(repaired.getSessionMemorySummary("spanning")?.key_prompts, [
+      "archived summary evidence", "active summary evidence",
+    ]);
+  } finally {
+    repaired.close();
+  }
+});
+
 test("invalid retention configuration blocks source deletion", () => {
   const home = tempHome();
   fs.writeFileSync(path.join(home, ".env"), "CODEX_LCM_RETENTION_DAYS=0\n", { mode: 0o600 });

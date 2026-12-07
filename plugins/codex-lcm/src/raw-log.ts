@@ -7,7 +7,7 @@ import { gunzipSync } from "node:zlib";
 import { loadConfig, type LcmConfig } from "./config.ts";
 import { parsePersistedEvent } from "./event-codec.ts";
 import type { NormalizedEvent } from "./events.ts";
-import { readManifest, segmentStoreState, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
+import { nextSegmentId, readManifest, segmentStoreState, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
 
 export type RawLogReadResult = {
   readonly events: NormalizedEvent[];
@@ -340,7 +340,7 @@ function appendActiveEvents(rawLogPath: string, segmentId: string, serialized: r
 function rotateActiveRawLog(config: LcmConfig): void {
   if (!fs.existsSync(config.rawLogPath) || fs.statSync(config.rawLogPath).size === 0) return;
   const manifest = readManifest(config.manifestPath);
-  const id = nextSegmentId(manifest.segments);
+  const id = nextSegmentId(manifest);
   const relativePath = path.join("segments", `${id}.jsonl`);
   const destinationPath = path.join(config.home, relativePath);
   if (fs.existsSync(destinationPath)) throw new Error(`Raw segment already exists: ${id}`);
@@ -369,16 +369,8 @@ function rotateActiveRawLog(config: LcmConfig): void {
   }
 }
 
-function nextSegmentId(segments: readonly SegmentRecord[]): string {
-  const lastNumericId = segments.reduce((maximum, segment) => {
-    const value = /^[0-9]+$/u.test(segment.id) ? Number(segment.id) : 0;
-    return Number.isSafeInteger(value) ? Math.max(maximum, value) : maximum;
-  }, 0);
-  return String(lastNumericId + 1).padStart(16, "0");
-}
-
 function activeSegmentId(config: LcmConfig): string {
-  return nextSegmentId(readManifest(config.manifestPath).segments);
+  return nextSegmentId(readManifest(config.manifestPath));
 }
 
 function segmentPath(config: LcmConfig, record: SegmentRecord): string {

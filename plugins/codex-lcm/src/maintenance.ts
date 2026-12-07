@@ -9,7 +9,7 @@ import type { LcmConfig } from "./config.ts";
 import { parsePersistedEvent } from "./event-codec.ts";
 import type { NormalizedEvent } from "./events.ts";
 import { segmentedRawLogState, withRawLogLock } from "./raw-log.ts";
-import { emptySegmentManifest, readManifest, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
+import { emptySegmentManifest, nextSegmentId, readManifest, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
 import {
   advanceRawLogState,
   backfillLocatorMetadata,
@@ -303,10 +303,10 @@ function expireSegments(
   const publishExpiration = () => withRawLogLock(config.rawLogPath, () => {
     const before = segmentedRawLogState(config);
     const current = readManifest(config.manifestPath);
-    writeManifestAtomic(config.manifestPath, {
-      ...current,
-      segments: current.segments.filter((record) => !expiredIds.has(record.id)),
-    });
+    const next = { ...current, segments: current.segments.filter((record) => !expiredIds.has(record.id)) };
+    const activeId = nextSegmentId(current);
+    if (nextSegmentId(next) !== activeId) next.minimum_active_segment_id = activeId;
+    writeManifestAtomic(config.manifestPath, next);
     return { before, after: segmentedRawLogState(config) };
   });
   if (db) {
