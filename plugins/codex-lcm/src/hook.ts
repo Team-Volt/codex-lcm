@@ -11,6 +11,7 @@ import {
   type HookStdout,
 } from "./host-profile.ts";
 import { queueMaintenance } from "./maintenance.ts";
+import { shouldStoreEventOverflow, storeEventOverflow } from "./overflow.ts";
 import { sha256 } from "./redact.ts";
 import { createStorage } from "./storage.ts";
 
@@ -19,41 +20,16 @@ export async function runHook(args: string[]): Promise<void> {
   if (!hookEvent) throw new Error("Usage: codex-lcm hook <event>");
   const config = loadConfig();
   const rawInput = await readStdinWithLimit(config.limits.maxOverflowInputBytes);
-  const payloadCwd = extractStringField(rawInput, "cwd") ?? process.env.PWD ?? process.cwd();
+  const hookInput = parseHookInput(rawInput);
+  const payloadCwd = nonEmptyString(hookInput.cwd) ?? process.env.PWD ?? process.cwd();
   const transcriptPath = hookEvent === "SubagentStop"
-    ? extractStringField(rawInput, "agent_transcript_path")
+    ? nonEmptyString(hookInput.agent_transcript_path)
     : undefined;
   const toolHook = hookEvent === "PreToolUse" || hookEvent === "PostToolUse";
   const repo = toolHook ? {} : resolveGitMetadata(payloadCwd);
-  const event = normalizeHookEvent({
-    hookEvent,
-    rawInput,
-    env: process.env,
-    repo,
-  });
-  if (event.truncations.length > 0 || Buffer.byteLength(rawInput, "utf8") > config.limits.maxInputBytes) {
-    const fullEvent = normalizeHookEvent({
-      hookEvent,
-      rawInput,
-      env: process.env,
-      repo,
-      limits: {
-        maxStringBytes: config.limits.maxOverflowInputBytes,
-        maxPayloadBytes: config.limits.maxOverflowInputBytes,
-      },
-    });
-    const content = JSON.stringify(fullEvent.payload);
-    const hash = sha256(content);
-    fs.mkdirSync(config.overflowDir, { recursive: true, mode: 0o700 });
-    const overflowPath = path.join(config.overflowDir, `${hash}.json`);
-    if (!fs.existsSync(overflowPath)) fs.writeFileSync(overflowPath, content, { mode: 0o600 });
-    event.payload.overflow_ref = {
-      sha256: hash,
-      byte_count: Buffer.byteLength(rawInput, "utf8"),
-      sanitized_byte_count: Buffer.byteLength(content, "utf8"),
-      path: overflowPath,
-    };
-  }
+  const eventInput = { hookEvent, rawInput, env: process.env, repo };
+  const event = normalizeHookEvent(eventInput);
+  if (shouldStoreEventOverflow(config, event)) storeEventOverflow(config, event, eventInput);
   const storage = createStorage({ config });
   try {
     if (toolHook) {
@@ -78,6 +54,7 @@ export async function runHook(args: string[]): Promise<void> {
     storage.close();
   }
   queueMaintenance(config);
+  if (hookEvent === "Stop" && hookInput.stop_hook_active === true) return;
   const stdout = postCompactRecoveryOutput({
     home: config.home,
     hookEvent: event.hook_event,
@@ -214,12 +191,15 @@ async function readStdinWithLimit(limit = DEFAULT_LIMITS.maxOverflowInputBytes):
   return Buffer.concat(chunks, bytes).toString("utf8");
 }
 
-function extractStringField(rawInput: string, key: string): string | undefined {
+function parseHookInput(rawInput: string): Record<string, unknown> {
   try {
-    const payload = JSON.parse(rawInput) as Record<string, unknown>;
-    const value = payload[key];
-    return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+    const input: unknown = JSON.parse(rawInput);
+    return isRecord(input) ? input : {};
   } catch {
-    return undefined;
+    return {};
   }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
 }

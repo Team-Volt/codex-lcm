@@ -271,6 +271,7 @@ export type Health = {
   raw_log_exists: boolean;
   index_exists: boolean;
   index_available: boolean;
+  index_synchronized?: boolean;
   index_error?: string;
   event_count: number;
   session_count: number;

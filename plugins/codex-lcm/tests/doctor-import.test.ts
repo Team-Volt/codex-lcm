@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import { loadConfig } from "../src/config.ts";
 import { importCodexSessions } from "../src/codex-import.ts";
+import type { DoctorReport } from "../src/doctor.ts";
 import { normalizeHookEvent } from "../src/events.ts";
+import { appendSegmentedEvents, segmentedRawLogState } from "../src/raw-log.ts";
 import { createStorage } from "../src/storage.ts";
-import { assertCliOk, runCli, runMcp, tempHome } from "./helpers.ts";
+import { assertCliOk, readJsonl, runCli, runMcp, tempHome } from "./helpers.ts";
 
 test("doctor reports actionable recommendations for an unwired empty install", () => {
   const codexHome = tempHome("codex-home-");
@@ -25,6 +29,100 @@ test("doctor reports actionable recommendations for an unwired empty install", (
   assert.equal(report.recommendations.some((text: string) => text.includes("codex plugin add codex-lcm@codex-lcm")), true);
   assert.equal(report.recommendations.some((text: string) => text.includes("import-codex-sessions")), true);
 });
+
+test("doctor warns about durable unindexed events until a later hook repairs the index", () => {
+  const { doctor, grep, hook, lcmHome } = missedIndexFixture();
+
+  assert.equal(readJsonl(path.join(lcmHome, "events.jsonl")).length, 2);
+  assert.deepEqual(grep(), []);
+  const stale = doctor();
+  assert.equal(stale.status, "warn");
+  assert.equal(stale.health.index_available, true);
+  assert.equal(stale.health.index_synchronized, false);
+  assert.equal(stale.health.event_count, 1);
+  assert.equal(stale.checks.find((check) => check.id === "storage-index")?.status, "ok");
+  assert.equal(stale.checks.find((check) => check.id === "index-freshness")?.status, "warn");
+  assert.deepEqual(grep(), []);
+
+  hook("followup", "normal hook capture after recovery");
+  const recovered = doctor();
+  assert.equal(recovered.status, "ok");
+  assert.equal(recovered.health.index_synchronized, true);
+  assert.equal(recovered.health.event_count, 3);
+  assert.deepEqual(grep(), ["missed"]);
+  assert.equal(readJsonl(path.join(lcmHome, "events.jsonl")).length, 3);
+});
+
+test("maintenance leaves durable unindexed events eligible for replay", () => {
+  const { env, grep, hook } = missedIndexFixture();
+  const maintenance = runCli(["maintain", "--once"], { env });
+  assertCliOk(maintenance);
+  assert.deepEqual(JSON.parse(maintenance.stdout).errors, []);
+
+  hook("followup", "normal hook capture after maintenance");
+  assert.deepEqual(grep(), ["missed"]);
+});
+
+test("doctor rechecks legacy markers that maintenance could stamp before replay", () => {
+  const { doctor, grep, hook, lcmHome } = missedIndexFixture();
+  const config = loadConfig({ home: lcmHome });
+  const db = new DatabaseSync(config.indexPath);
+  try {
+    db.prepare("DELETE FROM index_metadata WHERE key = 'raw_log_index_state_v2'").run();
+    db.prepare("INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('raw_log_index_state_v1', ?1)")
+      .run(JSON.stringify(segmentedRawLogState(config)));
+  } finally {
+    db.close();
+  }
+
+  assert.equal(doctor().health.index_synchronized, false);
+  assert.deepEqual(grep(), []);
+  hook("followup", "capture after upgrade");
+  assert.equal(doctor().health.index_synchronized, true);
+  assert.deepEqual(grep(), ["missed"]);
+});
+
+function missedIndexFixture() {
+  const codexHome = tempHome("codex-home-");
+  const lcmHome = tempHome("codex-lcm-home-");
+  const env = { CODEX_LCM_HOME: lcmHome, CODEX_LCM_MAINTENANCE_WORKER: "1" };
+  fs.writeFileSync(path.join(codexHome, "config.toml"), '[plugins."codex-lcm@codex-lcm"]\nenabled = true\n');
+  function hook(sessionId: string, prompt: string): void {
+    assertCliOk(runCli(["hook", "UserPromptSubmit"], {
+      input: JSON.stringify({ session_id: sessionId, cwd: lcmHome, prompt }),
+      env,
+    }));
+  }
+  function doctor(): DoctorReport {
+    const result = runCli(["doctor", "--codex-home", codexHome, "--json"], { env });
+    assertCliOk(result);
+    return JSON.parse(result.stdout);
+  }
+  function grep(): string[] {
+    const [response] = runMcp([{
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "lcm_grep", arguments: { query: "durablebeacon" } },
+    }], env);
+    return response.result.structuredContent.matches.map((match: { session_id: string }) => match.session_id);
+  }
+  hook("seed", "normal hook capture");
+  assert.equal(doctor().status, "ok");
+  const db = new DatabaseSync(path.join(lcmHome, "index.sqlite"));
+  try {
+    db.exec(`
+      CREATE TRIGGER fail_index_insert BEFORE INSERT ON events
+      WHEN NEW.session_id = 'missed'
+      BEGIN SELECT RAISE(ABORT, 'forced indexing failure'); END;
+    `);
+    hook("missed", "durablebeacon");
+  } finally {
+    db.exec("DROP TRIGGER IF EXISTS fail_index_insert");
+    db.close();
+  }
+  return { doctor, env, grep, hook, lcmHome };
+}
 
 test("import-codex-sessions dry-run counts importable records without writing storage", () => {
   const source = writeCodexSessionFixture();
@@ -91,6 +189,133 @@ test("import-codex-sessions ingests existing Codex JSONL sessions idempotently",
   assertCliOk(search);
   assert.match(search.stdout, /import fixture user request/u);
   assert.match(search.stdout, /import fixture assistant result/u);
+});
+
+test("Codex transcript import preserves searchable sanitized overflow across retries", () => {
+  const sourceDir = tempHome("codex-lcm-overflow-source-");
+  const home = tempHome("codex-lcm-overflow-import-");
+  const source = path.join(sourceDir, "session.jsonl");
+  const sessionId = "import-overflow-session";
+  const marker = "rhodonitequartzoverflow";
+  const syntheticSecret = "example-credential-that-must-be-removed";
+  const rows = [
+    {
+      timestamp: "2026-06-09T12:00:00Z",
+      type: "session_meta",
+      payload: { id: sessionId, cwd: "/tmp/overflow-import" },
+    },
+    {
+      timestamp: "2026-06-09T12:00:01Z",
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "call-overflow",
+        output: `${"fixture output ".repeat(5000)}${marker} token=${syntheticSecret}`,
+      },
+    },
+  ];
+  fs.writeFileSync(source, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  const env = { CODEX_LCM_HOME: home };
+  const importArgs = ["import-codex-sessions", "--from", source, "--json"];
+  const search = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "lcm_grep", arguments: { query: marker, contentScope: "overflow" } },
+  };
+
+  try {
+    const dryRun = runCli([...importArgs, "--dry-run"], { env });
+    assertCliOk(dryRun);
+    assert.equal(JSON.parse(dryRun.stdout).events_importable, 2);
+    assert.deepEqual(fs.readdirSync(home), []);
+
+    const first = runCli(importArgs, { env });
+    assertCliOk(first);
+    assert.equal(JSON.parse(first.stdout).events_imported, 2);
+    assert.deepEqual(JSON.parse(first.stdout).errors, []);
+    const [found] = runMcp([search], env);
+    const matches = found.result.structuredContent.overflow_matches;
+    assert.equal(matches.length, 1, "expected the imported tool result tail in overflow search");
+    const match = matches[0];
+    assert.equal(match.session_id, sessionId);
+    assert.match(match.snippet, new RegExp(marker, "u"));
+    assert.doesNotMatch(match.snippet, new RegExp(syntheticSecret, "u"));
+
+    const overflowDir = path.join(home, "overflow");
+    const files = fs.readdirSync(overflowDir);
+    assert.equal(files.length, 1);
+    const blob = path.join(overflowDir, files[0]);
+    fs.writeFileSync(blob, Buffer.alloc(fs.statSync(blob).size, "x"));
+
+    const retry = runCli(importArgs, { env });
+    assertCliOk(retry);
+    assert.equal(JSON.parse(retry.stdout).events_imported, 0);
+    assert.equal(JSON.parse(retry.stdout).events_skipped_duplicate, 2);
+    assert.deepEqual(fs.readdirSync(overflowDir), files);
+    const [restored] = runMcp([search], env);
+    assert.deepEqual(restored.result.structuredContent.overflow_matches, matches);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(sourceDir, { recursive: true, force: true });
+  }
+});
+
+test("retention cannot remove overflow from a pending transcript import batch", async () => {
+  const sourceDir = tempHome("codex-lcm-overflow-retention-source-");
+  const home = tempHome("codex-lcm-overflow-retention-");
+  const source = path.join(sourceDir, "session.jsonl");
+  const env = { CODEX_LCM_HOME: home, CODEX_LCM_RETENTION_DAYS: "1" };
+  const config = loadConfig({ env });
+  const marker = "verdigrisretentionoverflow";
+  const seed = createStorage({ config });
+  seed.close();
+  const event = (sessionId: string) => normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/overflow-retention", prompt: sessionId }),
+    now: () => new Date("2000-01-01T00:00:00Z"),
+  });
+  appendSegmentedEvents(config, [event("expired"), event("active")], { segmentCapBytes: 1 });
+  fs.writeFileSync(source, [
+    JSON.stringify({ type: "session_meta", payload: { id: "overflow-retention" } }),
+    JSON.stringify({
+      type: "response_item",
+      payload: { type: "function_call_output", output: `${"retention fixture ".repeat(4000)}${marker}` },
+    }),
+    ...Array<string>(998).fill('{"type":"ignored"}'),
+  ].join("\n") + "\n");
+
+  const storage = createStorage({ config });
+  try {
+    const prune = () => {
+      const result = runCli(["maintain", "--once"], { env });
+      assertCliOk(result);
+      return JSON.parse(result.stdout).expired;
+    };
+    let expiredDuringImport: number | undefined;
+    const report = await importCodexSessions(storage, {
+      from: source,
+      progress: (progress) => {
+        if (progress.records_read === 1000 && progress.events_imported === 0) {
+          expiredDuringImport = prune();
+        }
+      },
+    });
+    assert.equal(report.events_imported, 2);
+    assert.equal(expiredDuringImport, 0, "maintenance must leave uncommitted overflow alone");
+    assert.equal(prune(), 1, "retention can resume after the batch commits");
+    const [response] = runMcp([{
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "lcm_grep", arguments: { query: marker, contentScope: "overflow" } },
+    }], env);
+    assert.equal(response.result.structuredContent.overflow_matches.length, 1);
+  } finally {
+    storage.close();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(sourceDir, { recursive: true, force: true });
+  }
 });
 
 test("import-codex-sessions progress writes to stderr without corrupting JSON stdout", () => {

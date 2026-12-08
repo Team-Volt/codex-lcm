@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import type { NormalizedEvent } from "./events.ts";
+import type { LcmConfig } from "./config.ts";
+import { normalizeHookEvent, type NormalizedEvent, type NormalizeHookEventArgs } from "./events.ts";
+import { fsyncDirectory } from "./raw-segments.ts";
 import { sha256 } from "./redact.ts";
 
 export const DEFAULT_OVERFLOW_READ_BYTES = 64 * 1024;
@@ -33,6 +36,50 @@ export type OverflowSearchMatch = {
   snippet: string;
   scan_truncated: boolean;
 };
+
+export function shouldStoreEventOverflow(config: LcmConfig, event: NormalizedEvent): boolean {
+  return event.original_bytes <= config.limits.maxOverflowInputBytes
+    && (event.truncations.length > 0 || event.original_bytes > config.limits.maxInputBytes);
+}
+
+export function storeEventOverflow(config: LcmConfig, event: NormalizedEvent, input: NormalizeHookEventArgs): void {
+  const { maxOverflowInputBytes } = config.limits;
+  const fullEvent = normalizeHookEvent({
+    ...input,
+    limits: { maxStringBytes: maxOverflowInputBytes, maxPayloadBytes: maxOverflowInputBytes },
+  });
+  const content = JSON.stringify(fullEvent.payload);
+  const hash = sha256(content);
+  const overflowPath = path.join(config.overflowDir, `${hash}.json`);
+  event.payload.overflow_ref = {
+    sha256: hash,
+    byte_count: event.original_bytes,
+    sanitized_byte_count: Buffer.byteLength(content, "utf8"),
+    path: overflowPath,
+  };
+
+  const reference = overflowReferenceFromEvent(event);
+  if (reference && fs.existsSync(overflowPath)) {
+    try {
+      readVerifiedOverflowBuffer({ overflowDir: config.overflowDir, reference });
+      return;
+    } catch {}
+  }
+
+  const firstCreatedDirectory = fs.mkdirSync(config.overflowDir, { recursive: true, mode: 0o700 });
+  const temporaryPath = path.join(config.overflowDir, `.${hash}.${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temporaryPath, content, { flag: "wx", mode: 0o600, flush: true });
+    fs.renameSync(temporaryPath, overflowPath);
+    fsyncDirectory(config.overflowDir);
+    if (firstCreatedDirectory) {
+      fsyncDirectory(config.home);
+      if (firstCreatedDirectory === config.home) fsyncDirectory(path.dirname(config.home));
+    }
+  } finally {
+    fs.rmSync(temporaryPath, { force: true });
+  }
+}
 
 export function overflowReferenceFromEvent(event: NormalizedEvent): OverflowReference | undefined {
   const value = event.payload.overflow_ref;

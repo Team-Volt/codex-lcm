@@ -6,7 +6,7 @@ import { decodePersistedEvent } from "./event-codec.ts";
 import type { NormalizedEvent } from "./events.ts";
 import { extractFileReferences } from "./file-refs.ts";
 import { overflowReferenceFromEvent } from "./overflow.ts";
-import { rawLogState, readAllRawEvents, readRawEvents, segmentedRawLogState, type RawEventLocation, type RawLogState } from "./raw-log.ts";
+import { rawLogState, readAllRawEvents, readRawEvents, segmentedRawLogState, type LocatedRawEvent, type RawEventLocation, type RawLogState } from "./raw-log.ts";
 import { eventSearchText } from "./storage-context.ts";
 import { recordValue, rowToSessionMemorySummary, rowToSummaryNode } from "./storage-rows.ts";
 import { createSearchIndexTables, initializeStorageSchema } from "./storage-schema.ts";
@@ -28,15 +28,15 @@ const FILE_REF_BACKFILL_KEY = "file_refs_backfilled_v1";
 const DELEGATION_PARENT_BACKFILL_KEY = "delegation_parent_backfilled_v1";
 const EVENT_METADATA_BACKFILL_KEY = "event_metadata_backfilled_v1";
 const EVENT_LOCATOR_METADATA_BACKFILL_KEY = "event_locator_metadata_backfilled_v1";
-const RAW_LOG_INDEX_STATE_KEY = "raw_log_index_state_v1";
+const RAW_LOG_INDEX_STATE_KEY = "raw_log_index_state_v2";
 export const SEARCH_INDEX_VACUUM_KEY = "search_index_vacuum_v1";
 
 export type IndexEventResult = { readonly inserted: boolean; readonly summaryTouched: boolean };
 export type RawEventIdCache = {
   readonly state: RawLogState;
   readonly eventIds: Set<string>;
+  readonly overflowEventIds: Set<string>;
 };
-type RawEventIdRead = { readonly eventIds: Set<string>; readonly cache: RawEventIdCache };
 export type CleanupInspection = {
   readonly databaseBytesBefore: number;
   readonly eventFtsRowsBefore: number;
@@ -66,13 +66,17 @@ export function rollbackPreservingError(db: DatabaseSync | undefined, original: 
   }
 }
 
-export function readCachedRawEventIds(config: LcmConfig, cache: RawEventIdCache | undefined): RawEventIdRead {
+export function readCachedRawEventIds(config: LcmConfig, cache: RawEventIdCache | undefined): RawEventIdCache {
   const state = currentRawLogState(config);
-  if (cache && JSON.stringify(cache.state) === JSON.stringify(state)) {
-    return { eventIds: cache.eventIds, cache };
+  if (cache && JSON.stringify(cache.state) === JSON.stringify(state)) return cache;
+
+  const eventIds = new Set<string>();
+  const overflowEventIds = new Set<string>();
+  for (const event of readAllRawEvents(config)) {
+    eventIds.add(event.event_id);
+    if (overflowReferenceFromEvent(event)) overflowEventIds.add(event.event_id);
   }
-  const eventIds = new Set(Array.from(readAllRawEvents(config), (event) => event.event_id));
-  return { eventIds, cache: { state, eventIds } };
+  return { state, eventIds, overflowEventIds };
 }
 
 export function emptyCleanupReport(indexPath: string): IndexCleanupReport {
@@ -158,11 +162,14 @@ export function writableIndexHealth(
   graphNodeCounts: Record<string, number>,
   graphEdgeCounts: Record<string, number>,
 ): Health {
+  const segmentHealth = segmentStorageHealth(config);
   return {
-    ...segmentStorageHealth(config),
+    ...segmentHealth,
     home: config.home, raw_log_path: config.rawLogPath, index_path: config.indexPath,
     raw_log_exists: fs.existsSync(config.rawLogPath), index_exists: fs.existsSync(config.indexPath),
     index_available: true, ...(indexError ? { index_error: indexError } : {}),
+    index_synchronized: segmentHealth.migration_state !== "pending" && segmentHealth.migration_state !== "error"
+      && isRawLogIndexed(db, config),
     event_count: scalar(db, "SELECT COUNT(*) AS count FROM events"),
     session_count: scalar(db, "SELECT COUNT(*) AS count FROM sessions"),
     graph_node_count: sumCounts(graphNodeCounts), graph_edge_count: sumCounts(graphEdgeCounts),
@@ -184,14 +191,20 @@ export function rawHealth(config: LcmConfig, indexError: string | undefined): He
 }
 
 export function clearDerivedIndex(db: DatabaseSync): void {
-  db.prepare("DELETE FROM summary_node_fts").run();
-  db.prepare("DELETE FROM session_summary_fts").run();
-  db.prepare("DELETE FROM event_fts").run();
-  db.prepare("DELETE FROM summary_nodes").run();
-  db.prepare("DELETE FROM session_summaries").run();
-  db.prepare("DELETE FROM file_refs").run();
-  db.prepare("DELETE FROM events").run();
-  db.prepare("DELETE FROM sessions").run();
+  db.exec(`
+    DELETE FROM summary_node_fts WHERE rowid IN (
+      SELECT rowid FROM summary_nodes WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0)
+    );
+    DELETE FROM session_summary_fts WHERE rowid IN (
+      SELECT rowid FROM session_summaries WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0)
+    );
+    DELETE FROM summary_nodes WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0);
+    DELETE FROM session_summaries WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0);
+    DELETE FROM event_fts;
+    DELETE FROM file_refs;
+    DELETE FROM events;
+    DELETE FROM sessions WHERE event_count <> 0;
+  `);
   db.prepare("DELETE FROM index_metadata").run();
 }
 
@@ -212,22 +225,36 @@ export function knownEventIds(db: DatabaseSync | undefined, rawLogPath: string, 
   return known;
 }
 
-export function indexedEventsById(db: DatabaseSync): Map<string, string> {
-  return new Map(db.prepare(`SELECT event_id, ${STORED_EVENT_JSON_SQL} AS raw_json FROM events`).all().map((row) => {
-    const record = recordValue(row);
-    return [String(record.event_id), String(record.raw_json)];
-  }));
-}
-
 export function indexedRawLogState(db: DatabaseSync): string | undefined {
   const row = recordValue(db.prepare("SELECT value FROM index_metadata WHERE key = ?1").get(RAW_LOG_INDEX_STATE_KEY));
   return typeof row.value === "string" ? row.value : undefined;
 }
 
-export function indexedActiveLogIsAppendOnly(db: DatabaseSync, config: LcmConfig): boolean {
+export function indexedActiveLogIsAppendOnly(db: DatabaseSync, current: RawLogState): boolean {
   const parsed = parsedIndexedRawLogState(db);
-  const current = segmentedRawLogState(config);
   return parsed !== undefined && parsed.segmentState === current.segmentState && current.size > parsed.size;
+}
+
+export function indexedActiveEventsMatch(db: DatabaseSync, events: readonly LocatedRawEvent[]): boolean {
+  const segmentId = events[0]?.location?.segmentId;
+  if (!segmentId) return false;
+  const eventsById = new Map(events.map((located) => [located.event.event_id, located]));
+  const indexed = db.prepare(`
+    SELECT event_id, segment_id, raw_offset, raw_length, raw_json FROM events WHERE segment_id = ?1 OR segment_id IS NULL
+  `).iterate(segmentId);
+  for (const row of indexed) {
+    const located = typeof row.event_id === "string" ? eventsById.get(row.event_id) : undefined;
+    if (!located || !indexedEventMatches(row, located)) return false;
+  }
+  return true;
+}
+
+export function indexedEventMatches(row: Record<string, unknown>, located: LocatedRawEvent): boolean {
+  return located.location !== undefined
+    && row.segment_id === located.location.segmentId
+    && row.raw_offset === located.location.offset
+    && row.raw_length === located.location.length
+    && (row.raw_json === "" || row.raw_json === JSON.stringify(located.event));
 }
 
 function parsedIndexedRawLogState(db: DatabaseSync): { readonly size: number; readonly segmentState?: string } | undefined {
@@ -256,6 +283,11 @@ export function recordRawLogState(db: DatabaseSync, state: RawLogState): void {
     INSERT INTO index_metadata (key, value) VALUES (?1, ?2)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `).run(RAW_LOG_INDEX_STATE_KEY, JSON.stringify(state));
+}
+
+export function advanceRawLogState(db: DatabaseSync, before: RawLogState, after: RawLogState): void {
+  db.prepare("UPDATE index_metadata SET value = ?1 WHERE key = ?2 AND value = ?3")
+    .run(JSON.stringify(after), RAW_LOG_INDEX_STATE_KEY, JSON.stringify(before));
 }
 
 export function invalidateRawLogState(db: DatabaseSync): void {

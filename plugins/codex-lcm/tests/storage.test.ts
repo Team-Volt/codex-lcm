@@ -515,6 +515,12 @@ test("compresses a verified closed segment and keeps locator reads available", (
   });
   appendSegmentedEvents(config, [next], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
 
+  const indexed = createStorage({ home });
+  try {
+    assert.equal(indexed.health().index_synchronized, true);
+  } finally {
+    indexed.close();
+  }
   const report = runMaintenanceOnce(config);
 
   assert.equal(report.compressed, 1);
@@ -522,6 +528,12 @@ test("compresses a verified closed segment and keeps locator reads available", (
   assert.equal(record.compressed, true);
   assert.equal(fs.existsSync(path.join(home, record.path)), true);
   assert.deepEqual(readLocatedEvent(config, firstLocation), first);
+  const readOnly = createStorage({ home, readOnly: true });
+  try {
+    assert.equal(readOnly.health().index_synchronized, true);
+  } finally {
+    readOnly.close();
+  }
 });
 
 test("rebuilds a deleted index with locators that allow archived payload clearing", () => {
@@ -590,6 +602,19 @@ test("expires configured raw history while preserving session summaries", () => 
   });
   appendSegmentedEvents(config, [next], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
 
+  const indexed = createStorage({ config });
+  try {
+    assert.equal(indexed.health().index_synchronized, true);
+  } finally {
+    indexed.close();
+  }
+  const missed = normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "retention-missed", cwd: "/tmp/retention", prompt: "pending replay" }),
+    env: {},
+    now: () => new Date("2026-08-06T01:00:00.000Z"),
+  });
+  appendSegmentedEvents(config, [missed]);
   const report = runMaintenanceOnce(config, { now: () => new Date("2026-08-06T00:00:00.000Z") });
 
   assert.equal(report.expired, 1);
@@ -598,7 +623,50 @@ test("expires configured raw history while preserving session summaries", () => 
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM events WHERE event_id = ?1").get(oldEvent.event_id)?.count, 0);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sessions WHERE session_id = ?1").get(oldEvent.session_id)?.count, 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM session_summaries WHERE session_id = ?1").get(oldEvent.session_id)?.count, 1);
+  const reopened = createStorage({ config });
+  try {
+    assert.equal(reopened.health().index_synchronized, true);
+    assert.equal(reopened.getSessionMemorySummary(oldEvent.session_id)?.session_id, oldEvent.session_id);
+    assert.equal(reopened.hasEvent(missed.event_id), true);
+    assert.equal(reopened.hasEvent(oldEvent.event_id), false);
+  } finally {
+    reopened.close();
+  }
   db.close();
+});
+
+test("repair preserves the expired portion of a partially retained session summary", () => {
+  const home = tempHome();
+  const config = loadConfig({ home, env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+  const event = (sessionId: string, prompt: string, timestamp: string) => normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/retention", prompt }),
+    env: {},
+    now: () => new Date(timestamp),
+  });
+  const old = event("spanning", "archived summary evidence", "2026-06-01T00:00:00.000Z");
+  const active = event("spanning", "active summary evidence", "2026-08-06T00:00:00.000Z");
+  const missed = event("unrelated", "durable pending event", "2026-08-06T01:00:00.000Z");
+  const initial = createStorage({ config });
+  initial.ingest(old);
+  initial.close();
+  const [location] = appendSegmentedEvents(config, [active], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+  createStorage({ config }).close();
+  appendSegmentedEvents(config, [missed]);
+  assert.equal(runMaintenanceOnce(config, { now: () => new Date(missed.timestamp) }).expired, 1);
+  assert.deepEqual(readLocatedEvent(config, location), active);
+
+  const repaired = createStorage({ config });
+  try {
+    assert.equal(repaired.hasEvent(missed.event_id), true);
+    assert.equal(repaired.hasEvent(old.event_id), false);
+    assert.equal(repaired.health().index_synchronized, true);
+    assert.deepEqual(repaired.getSessionMemorySummary("spanning")?.key_prompts, [
+      "archived summary evidence", "active summary evidence",
+    ]);
+  } finally {
+    repaired.close();
+  }
 });
 
 test("invalid retention configuration blocks source deletion", () => {
@@ -857,7 +925,7 @@ test("writable storage preserves indexed rows and replays valid events when raw 
     rawInput: JSON.stringify({
       session_id: "partial-indexed-session",
       cwd: "/tmp/partial-indexed",
-      prompt: "keep this usable indexed evidence",
+      prompt: `keep this usable indexed evidence ${"seed ".repeat(50)}`,
     }),
     env: {},
     now: () => new Date("2026-06-09T12:00:00.000Z"),
@@ -880,11 +948,13 @@ test("writable storage preserves indexed rows and replays valid events when raw 
     `${JSON.stringify(rawOnly)}\n{"event_id":"partial`,
     { mode: 0o600 },
   );
+  assert.ok(fs.statSync(path.join(home, "events.jsonl")).size < Buffer.byteLength(`${JSON.stringify(indexedOnly)}\n`));
 
   const reopened = createStorage({ home });
   const health = reopened.health();
 
   assert.equal(health.event_count, 2);
+  assert.equal(health.index_synchronized, false);
   assert.match(health.index_error ?? "", /malformed|partial/iu);
   assert.deepEqual(reopened.searchSessions({ query: "usable indexed evidence", limit: 5 }).map((match) => match.session_id), [
     "partial-indexed-session",
@@ -975,7 +1045,11 @@ test("writable storage repairs same-count raw and SQLite event ID mismatches", (
   });
   const rawOnly = normalizeHookEvent({
     hookEvent: "UserPromptSubmit",
-    rawInput: JSON.stringify({ session_id: "raw-only", cwd: "/tmp/raw-only", prompt: "raw only replacement prompt" }),
+    rawInput: JSON.stringify({
+      session_id: "raw-only",
+      cwd: "/tmp/raw-only",
+      prompt: `raw only replacement prompt ${"replacement ".repeat(20)}`,
+    }),
     env: {},
     now: () => new Date("2026-06-09T12:00:01.000Z"),
   });
@@ -987,6 +1061,7 @@ test("writable storage repairs same-count raw and SQLite event ID mismatches", (
   const reopened = createStorage({ home });
 
   assert.equal(reopened.health().event_count, 1);
+  assert.equal(reopened.health().index_synchronized, true);
   assert.deepEqual(reopened.searchSessions({ query: "replacement", limit: 5 }).map((match) => match.session_id), ["raw-only"]);
   assert.deepEqual(reopened.searchSessions({ query: "stale", limit: 5 }).map((match) => match.session_id), []);
 
@@ -1542,9 +1617,16 @@ test("raw-log coordinator setup failures do not enter the callback", () => {
 });
 
 test("constructor replay leaves an interleaved raw append visible to the next opener", () => {
-  // Given: one raw event and an append injected after replay takes its snapshot.
   const home = tempHome();
   const rawLogPath = path.join(home, "events.jsonl");
+  const initial = createStorage({ home });
+  initial.ingest(normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "already-indexed", cwd: "/tmp/replay-race", prompt: "already indexed" }),
+    env: {},
+    now,
+  }));
+  initial.close();
   const seed = normalizeHookEvent({
     hookEvent: "UserPromptSubmit",
     rawInput: JSON.stringify({ session_id: "replay-seed", cwd: "/tmp/replay-race", prompt: "seed" }),
@@ -1574,17 +1656,73 @@ test("constructor replay leaves an interleaved raw append visible to the next op
   // When: the first opener completes replay, then a second opener checks the persisted state.
   try {
     const first = createStorage({ home });
-    first.close();
+    try {
+      assert.equal(first.hasEvent(seed.event_id), true);
+      assert.equal(first.hasEvent(interleaved.event_id), false);
+      assert.equal(first.health().index_synchronized, false);
+    } finally {
+      first.close();
+    }
   } finally {
     prototype.indexEventInTransaction = originalIndexEventInTransaction;
   }
   const reopened = createStorage({ home });
 
   // Then: the append that raced replay is present in both authority and index.
-  assert.equal(Array.from(readAllRawEvents(loadConfig({ home }))).length, 2);
-  assert.equal(reopened.health().event_count, 2);
+  assert.equal(Array.from(readAllRawEvents(loadConfig({ home }))).length, 3);
+  assert.equal(reopened.health().event_count, 3);
+  assert.equal(reopened.health().index_synchronized, true);
   assert.equal(reopened.hasEvent(interleaved.event_id), true);
   reopened.close();
+});
+
+test("active replay cannot restore raw events deleted by concurrent retention", () => {
+  const home = tempHome();
+  fs.writeFileSync(path.join(home, ".env"), "CODEX_LCM_RETENTION_DAYS=30\n", { mode: 0o600 });
+  const config = loadConfig({ home });
+  const event = (sessionId: string, timestamp: string) => normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: sessionId, prompt: sessionId }),
+    env: {},
+    now: () => new Date(timestamp),
+  });
+  const first = event("expired-before-replay", "2026-06-01T00:00:00.000Z");
+  const missed = event("expired-during-replay", "2026-06-01T01:00:00.000Z");
+  const retained = event("still-retained", "2026-08-06T00:00:00.000Z");
+  const initial = createStorage({ config });
+  initial.ingest(first);
+  initial.close();
+  appendRawEvents(config.rawLogPath, [missed]);
+
+  const originalExec = DatabaseSync.prototype.exec;
+  let expired = 0;
+  DatabaseSync.prototype.exec = function (sql) {
+    const stack = new Error().stack;
+    if (sql === "BEGIN IMMEDIATE" && stack?.includes("replayActiveRawLogToIndex") && !stack.includes("withRawLogLock")) {
+      DatabaseSync.prototype.exec = originalExec;
+      appendSegmentedEvents(config, [retained], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+      createStorage({ config }).close();
+      expired = runMaintenanceOnce(config, { now: () => new Date(retained.timestamp) }).expired;
+    }
+    return originalExec.call(this, sql);
+  };
+
+  try {
+    const reopened = createStorage({ config });
+    try {
+      assert.equal(expired, 1);
+      assert.deepEqual(Array.from(readAllRawEvents(config), ({ event_id }) => event_id), [retained.event_id]);
+      assert.equal(reopened.hasEvent(first.event_id), false);
+      assert.equal(reopened.hasEvent(missed.event_id), false);
+      assert.equal(reopened.hasEvent(retained.event_id), true);
+      assert.equal(reopened.health().index_synchronized, true);
+      assert.equal(reopened.getSessionMemorySummary(first.session_id)?.session_id, first.session_id);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    DatabaseSync.prototype.exec = originalExec;
+  }
 });
 
 test("raw-log workers with the same PID do not clear each other's active lock", async () => {

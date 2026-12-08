@@ -58,11 +58,21 @@ node bin/codex-lcm cleanup --apply --json
 ```
 
 `doctor` reports install wiring, storage health, capture state, summary index
-state, and recommendations. `import-codex-sessions` imports existing Codex
+state, and recommendations. When SQLite is available, `health --json` includes
+`index_synchronized`. A false value means the raw log and the last confirmed
+index state differ, or a legacy migration is incomplete. Recall may miss events
+until a capture hook or another writable command replays the log. On upgrade,
+the first writable command checks older synchronization markers against the
+raw log before reporting the index as current.
+`import-codex-sessions` imports existing Codex
 session JSONL files from `~/.codex/sessions` unless `--from PATH` is provided.
 It leaves source transcripts untouched and skips duplicate event IDs on repeated
-runs. Re-run it after upgrading to backfill parent-session links, model and
-reasoning metadata, and cumulative token usage from existing transcripts.
+runs. For imports within the 8 MiB overflow limit, truncated payloads have a
+sanitized overflow copy. To recover output omitted by an earlier import, import
+the original transcript into a fresh `CODEX_LCM_HOME`. Re-importing into the
+same home keeps the existing event and its references. Re-run the import after
+upgrading to backfill parent-session links, model and reasoning metadata, and
+cumulative token usage from existing transcripts.
 `sessions` accepts time, cwd, repository, parent-session, root-only, compact-summary,
 and cursor filters. `usage --roots-only` includes descendant session tokens, so
 root-task totals account for delegated work. `cleanup` previews a high-signal

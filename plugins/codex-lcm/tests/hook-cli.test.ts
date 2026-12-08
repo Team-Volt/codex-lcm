@@ -612,26 +612,52 @@ test("PostCompact pending marker nudges the next same-turn tool result", () => {
   assert.match(output.hookSpecificOutput.additionalContext, /lcm_pack_context/u);
 });
 
-test("PostCompact pending marker blocks same-turn completion until LCM recovery", () => {
-  // Given
+test("PostCompact requests recovery once per turn and keeps it pending on Stop re-entry", () => {
   const home = tempHome();
   const env = { CODEX_LCM_HOME: home };
+  const session = { session_id: "same-turn-stop-session", cwd: "/tmp/same-turn-stop" };
+  const turn = { ...session, turn_id: "turn-1" };
   assertCliOk(runCli(["hook", "PostCompact"], {
-    input: JSON.stringify({ session_id: "same-turn-stop-session", cwd: "/tmp/same-turn-stop", trigger: "auto" }),
+    input: JSON.stringify({ ...turn, trigger: "auto" }),
     env,
   }));
 
-  // When
   const stop = runCli(["hook", "Stop"], {
-    input: JSON.stringify({ session_id: "same-turn-stop-session", cwd: "/tmp/same-turn-stop" }),
+    input: JSON.stringify({ ...turn, stop_hook_active: false }),
     env,
   });
-
-  // Then
   assertCliOk(stop);
-  const output = JSON.parse(stop.stdout) as { readonly decision: string; readonly reason: string };
-  assert.equal(output.decision, "block");
-  assert.equal(output.reason, "Post-compaction LCM recovery required: call `lcm_pack_context`, then continue.");
+  assert.deepEqual(JSON.parse(stop.stdout), {
+    decision: "block",
+    reason: "Post-compaction LCM recovery required: call `lcm_pack_context`, then continue.",
+  });
+
+  const reentry = runCli(["hook", "Stop"], {
+    input: JSON.stringify({ ...turn, stop_hook_active: true }),
+    env,
+  });
+  assertCliOk(reentry);
+  assert.equal(reentry.stdout, "");
+
+  const resumed = runCli(["hook", "SessionStart"], {
+    input: JSON.stringify({ ...session, source: "resume" }),
+    env,
+  });
+  assertCliOk(resumed);
+  const resumeOutput: unknown = JSON.parse(resumed.stdout);
+  assertHookAdditionalContextOutput(resumeOutput);
+  assert.equal(resumeOutput.hookSpecificOutput.hookEventName, "SessionStart");
+  assert.match(resumeOutput.hookSpecificOutput.additionalContext, /lcm_pack_context/u);
+
+  const prompt = runCli(["hook", "UserPromptSubmit"], {
+    input: JSON.stringify({ ...session, turn_id: "turn-2", prompt: "Continue" }),
+    env,
+  });
+  assertCliOk(prompt);
+  const promptOutput: unknown = JSON.parse(prompt.stdout);
+  assertHookAdditionalContextOutput(promptOutput);
+  assert.equal(promptOutput.hookSpecificOutput.hookEventName, "UserPromptSubmit");
+  assert.match(promptOutput.hookSpecificOutput.additionalContext, /lcm_pack_context/u);
 });
 
 test("post-compaction recovery stays pending until lcm_pack_context completes", () => {

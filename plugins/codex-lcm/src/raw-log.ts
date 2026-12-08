@@ -7,7 +7,7 @@ import { gunzipSync } from "node:zlib";
 import { loadConfig, type LcmConfig } from "./config.ts";
 import { parsePersistedEvent } from "./event-codec.ts";
 import type { NormalizedEvent } from "./events.ts";
-import { readManifest, segmentStoreState, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
+import { nextSegmentId, readManifest, segmentStoreState, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
 
 export type RawLogReadResult = {
   readonly events: NormalizedEvent[];
@@ -152,21 +152,21 @@ export function* readAllRawEvents(config: LcmConfig): Generator<NormalizedEvent>
   for (const located of readAllLocatedRawEvents(config)) yield located.event;
 }
 
-export function* readAllLocatedRawEvents(config: LcmConfig): Generator<LocatedRawEvent> {
+export function* readAllLocatedRawEvents(config: LcmConfig, onMalformedLine?: () => void): Generator<LocatedRawEvent> {
   const manifest = readManifest(config.manifestPath);
   if (manifest.migration?.complete === false) {
-    for (const event of readRawFileEvents(relativeStorePath(config, manifest.migration.legacy_path))) yield { event };
-    yield* readActiveRawEvents(config);
+    for (const event of readRawFileEvents(relativeStorePath(config, manifest.migration.legacy_path), onMalformedLine)) yield { event };
+    yield* readActiveRawEvents(config, onMalformedLine);
     return;
   }
   for (const record of manifest.segments) {
-    yield* readSegmentLocatedEvents(config, record);
+    yield* readSegmentLocatedEvents(config, record, onMalformedLine);
   }
-  yield* readActiveRawEvents(config);
+  yield* readActiveRawEvents(config, onMalformedLine);
 }
 
-export function* readActiveRawEvents(config: LcmConfig): Generator<LocatedRawEvent> {
-  yield* readRawFileLocatedEvents(config.rawLogPath, activeSegmentId(config));
+export function* readActiveRawEvents(config: LcmConfig, onMalformedLine?: () => void): Generator<LocatedRawEvent> {
+  yield* readRawFileLocatedEvents(config.rawLogPath, activeSegmentId(config), onMalformedLine);
 }
 
 export function readAllRawLog(config: LcmConfig): RawLogReadResult {
@@ -340,7 +340,7 @@ function appendActiveEvents(rawLogPath: string, segmentId: string, serialized: r
 function rotateActiveRawLog(config: LcmConfig): void {
   if (!fs.existsSync(config.rawLogPath) || fs.statSync(config.rawLogPath).size === 0) return;
   const manifest = readManifest(config.manifestPath);
-  const id = nextSegmentId(manifest.segments);
+  const id = nextSegmentId(manifest);
   const relativePath = path.join("segments", `${id}.jsonl`);
   const destinationPath = path.join(config.home, relativePath);
   if (fs.existsSync(destinationPath)) throw new Error(`Raw segment already exists: ${id}`);
@@ -369,16 +369,8 @@ function rotateActiveRawLog(config: LcmConfig): void {
   }
 }
 
-function nextSegmentId(segments: readonly SegmentRecord[]): string {
-  const lastNumericId = segments.reduce((maximum, segment) => {
-    const value = /^[0-9]+$/u.test(segment.id) ? Number(segment.id) : 0;
-    return Number.isSafeInteger(value) ? Math.max(maximum, value) : maximum;
-  }, 0);
-  return String(lastNumericId + 1).padStart(16, "0");
-}
-
 function activeSegmentId(config: LcmConfig): string {
-  return nextSegmentId(readManifest(config.manifestPath).segments);
+  return nextSegmentId(readManifest(config.manifestPath));
 }
 
 function segmentPath(config: LcmConfig, record: SegmentRecord): string {
@@ -390,14 +382,16 @@ function segmentPath(config: LcmConfig, record: SegmentRecord): string {
   return targetPath;
 }
 
-function* readSegmentLocatedEvents(config: LcmConfig, record: SegmentRecord): Generator<LocatedRawEvent> {
+function* readSegmentLocatedEvents(
+  config: LcmConfig, record: SegmentRecord, onMalformedLine?: () => void,
+): Generator<LocatedRawEvent> {
   const targetPath = segmentPath(config, record);
   if (!record.compressed) {
     verifyPlainSegment(targetPath, record);
-    yield* readRawFileLocatedEvents(targetPath, record.id);
+    yield* readRawFileLocatedEvents(targetPath, record.id, onMalformedLine);
     return;
   }
-  yield* readRawBufferLocatedEvents(readVerifiedSegmentContent(targetPath, record), record.id);
+  yield* readRawBufferLocatedEvents(readVerifiedSegmentContent(targetPath, record), record.id, onMalformedLine);
 }
 
 function readSegmentLog(config: LcmConfig, record: SegmentRecord): RawLogReadResult {
@@ -483,27 +477,32 @@ function hashRawFile(rawLogPath: string): string {
   return hash.digest("hex");
 }
 
-function* readRawFileEvents(rawLogPath: string): Generator<NormalizedEvent> {
+function* readRawFileEvents(rawLogPath: string, onMalformedLine?: () => void): Generator<NormalizedEvent> {
   if (!fs.existsSync(rawLogPath)) return;
   for (const line of readRawFileLines(rawLogPath)) {
     if (line.trim().length === 0) continue;
     const event = parsePersistedEvent(line);
     if (event) yield event;
+    else onMalformedLine?.();
   }
 }
 
-function* readRawFileLocatedEvents(rawLogPath: string, segmentId: string): Generator<LocatedRawEvent> {
+function* readRawFileLocatedEvents(
+  rawLogPath: string, segmentId: string, onMalformedLine?: () => void,
+): Generator<LocatedRawEvent> {
   if (!fs.existsSync(rawLogPath)) return;
   for (const record of readRawFileLineRecords(rawLogPath)) {
     if (record.line.trim().length === 0) continue;
     const event = parsePersistedEvent(record.line);
     if (event) {
       yield { event, location: { segmentId, offset: record.offset, length: record.length } };
-    }
+    } else onMalformedLine?.();
   }
 }
 
-function* readRawBufferLocatedEvents(content: Buffer, segmentId: string): Generator<LocatedRawEvent> {
+function* readRawBufferLocatedEvents(
+  content: Buffer, segmentId: string, onMalformedLine?: () => void,
+): Generator<LocatedRawEvent> {
   let lineStart = 0;
   for (let index = 0; index <= content.length; index += 1) {
     if (index < content.length && content[index] !== 0x0a) continue;
@@ -512,6 +511,7 @@ function* readRawBufferLocatedEvents(content: Buffer, segmentId: string): Genera
     if (line.trim().length > 0) {
       const event = parsePersistedEvent(line);
       if (event) yield { event, location: { segmentId, offset: lineStart, length } };
+      else onMalformedLine?.();
     }
     lineStart = index + 1;
   }

@@ -17,6 +17,7 @@ export type SegmentRecord = {
 
 export type SegmentManifest = {
   version: 1;
+  minimum_active_segment_id?: string;
   migration?: { legacy_path: string; offset: number; complete: boolean; error?: string };
   segments: SegmentRecord[];
 };
@@ -60,6 +61,15 @@ export function writeManifestAtomic(manifestPath: string, manifest: SegmentManif
   fsyncDirectory(directory);
 }
 
+export function nextSegmentId(manifest: SegmentManifest): string {
+  const lastArchivedId = manifest.segments.reduce((maximum, segment) => {
+    const value = /^\d+$/u.test(segment.id) ? Number(segment.id) : 0;
+    return Number.isSafeInteger(value) ? Math.max(maximum, value) : maximum;
+  }, 0);
+  const minimumActiveId = Number(manifest.minimum_active_segment_id ?? 1);
+  return String(Math.max(lastArchivedId + 1, minimumActiveId)).padStart(16, "0");
+}
+
 export function segmentStoreState(manifest: SegmentManifest): string {
   return sha256(JSON.stringify(manifest));
 }
@@ -88,8 +98,12 @@ export function segmentStorageHealth(config: LcmConfig): SegmentStorageHealth {
 function validateManifest(value: unknown): SegmentManifest {
   if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.segments)) fail();
   const migration = value.migration === undefined ? undefined : validateMigration(value.migration);
+  const activeId = value.minimum_active_segment_id;
+  if (activeId !== undefined && (typeof activeId !== "string" || !/^\d{16}$/u.test(activeId)
+    || Number(activeId) <= 0 || !Number.isSafeInteger(Number(activeId)))) fail();
   return {
     version: 1,
+    ...(activeId === undefined ? {} : { minimum_active_segment_id: activeId }),
     ...(migration === undefined ? {} : { migration }),
     segments: value.segments.map(validateSegment),
   };
@@ -156,7 +170,7 @@ function fail(): never {
   throw new Error("Malformed segment manifest.");
 }
 
-function fsyncDirectory(directory: string): void {
+export function fsyncDirectory(directory: string): void {
   if (process.platform === "win32") return;
   const descriptor = fs.openSync(directory, "r");
   try {
