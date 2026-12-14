@@ -8,8 +8,16 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import type { LcmConfig } from "./config.ts";
 import { parsePersistedEvent } from "./event-codec.ts";
 import type { NormalizedEvent } from "./events.ts";
-import { segmentedRawLogState, withRawLogLock } from "./raw-log.ts";
-import { emptySegmentManifest, nextSegmentId, readManifest, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
+import { newestEventTimestamp, readSegmentLog, segmentedRawLogState, withRawLogLock } from "./raw-log.ts";
+import {
+  emptySegmentManifest,
+  fsyncDirectory,
+  ManifestDirectorySyncError,
+  nextSegmentId,
+  readManifest,
+  writeManifestAtomic,
+  type SegmentRecord,
+} from "./raw-segments.ts";
 import {
   advanceRawLogState,
   backfillLocatorMetadata,
@@ -86,9 +94,9 @@ export function cutOverLegacyLog(config: LcmConfig): boolean {
 
     fs.mkdirSync(config.segmentsDir, { recursive: true, mode: 0o700 });
     fs.renameSync(config.rawLogPath, legacyPath);
-    fsyncDirectory(config.segmentsDir);
-    fsyncDirectory(config.home);
     try {
+      fsyncDirectory(config.segmentsDir);
+      fsyncDirectory(config.home);
       fs.writeFileSync(config.rawLogPath, "", { mode: 0o600, flag: "wx" });
       writeManifestAtomic(config.manifestPath, {
         version: 1,
@@ -97,8 +105,10 @@ export function cutOverLegacyLog(config: LcmConfig): boolean {
       });
       return true;
     } catch (error) {
-      if (fs.existsSync(config.rawLogPath) && fs.statSync(config.rawLogPath).size === 0) fs.unlinkSync(config.rawLogPath);
-      fs.renameSync(legacyPath, config.rawLogPath);
+      if (!(error instanceof ManifestDirectorySyncError)) {
+        if (fs.existsSync(config.rawLogPath) && fs.statSync(config.rawLogPath).size === 0) fs.unlinkSync(config.rawLogPath);
+        fs.renameSync(legacyPath, config.rawLogPath);
+      }
       throw error;
     }
   });
@@ -295,26 +305,47 @@ function expireSegments(
 ): { readonly expired: number; readonly errors: readonly string[] } {
   if (config.configError) return { expired: 0, errors: [config.configError] };
   if (config.retentionDays === undefined) return { expired: 0, errors: [] };
-  const cutoff = new Date(now.getTime() - config.retentionDays * 24 * 60 * 60 * 1_000).toISOString();
-  const manifest = readManifest(config.manifestPath);
-  const expired = manifest.segments.filter((record) => record.last_timestamp < cutoff);
-  if (expired.length === 0) return { expired: 0, errors: [] };
-  const expiredIds = new Set(expired.map((record) => record.id));
-  const publishExpiration = () => withRawLogLock(config.rawLogPath, () => {
+  const cutoff = now.getTime() - config.retentionDays * 24 * 60 * 60 * 1_000;
+  const expired = new Map<string, SegmentRecord>();
+  const correctedTimestamps = new Map<string, string>();
+  const errors: string[] = [];
+  for (const record of readManifest(config.manifestPath).segments) {
+    if (!(Date.parse(record.last_timestamp) < cutoff)) continue;
+    try {
+      // Older manifests recorded the last appended timestamp, which can understate the newest event.
+      const { events, malformedLineCount } = readSegmentLog(config, record);
+      if (malformedLineCount > 0 || events.length !== record.event_count) {
+        throw new Error(`Segment event count failed: ${record.id}`);
+      }
+      const newest = events.length === 0 ? record.last_timestamp : newestEventTimestamp(events);
+      if (newest === undefined) throw new Error(`Segment timestamp could not be verified: ${record.id}`);
+      if (Date.parse(newest) < cutoff) expired.set(record.id, record);
+      else correctedTimestamps.set(record.id, newest);
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (expired.size === 0 && correctedTimestamps.size === 0) return { expired: 0, errors };
+
+  const publishRetention = () => withRawLogLock(config.rawLogPath, () => {
     const before = segmentedRawLogState(config);
     const current = readManifest(config.manifestPath);
-    const next = { ...current, segments: current.segments.filter((record) => !expiredIds.has(record.id)) };
+    const segments = current.segments.filter((record) => !expired.has(record.id)).map((record) => {
+      const corrected = correctedTimestamps.get(record.id);
+      return corrected === undefined ? record : { ...record, last_timestamp: corrected };
+    });
+    const next = { ...current, segments };
     const activeId = nextSegmentId(current);
     if (nextSegmentId(next) !== activeId) next.minimum_active_segment_id = activeId;
     writeManifestAtomic(config.manifestPath, next);
     return { before, after: segmentedRawLogState(config) };
   });
-  if (db) {
+  if (db && expired.size > 0) {
     db.exec("BEGIN IMMEDIATE");
     try {
       const previouslyIndexed = indexedRawLogState(db);
       invalidateRawLogState(db);
-      for (const record of expired) {
+      for (const record of expired.values()) {
         db.prepare("DELETE FROM event_fts WHERE rowid IN (SELECT rowid FROM events WHERE segment_id = ?1)").run(record.id);
         db.prepare("DELETE FROM file_refs WHERE observed_event_id IN (SELECT event_id FROM events WHERE segment_id = ?1)").run(record.id);
         db.prepare("DELETE FROM events WHERE segment_id = ?1").run(record.id);
@@ -322,7 +353,7 @@ function expireSegments(
       db.prepare(`
         UPDATE sessions SET event_count = (SELECT COUNT(*) FROM events WHERE events.session_id = sessions.session_id)
       `).run();
-      const state = publishExpiration();
+      const state = publishRetention();
       if (previouslyIndexed === JSON.stringify(state.before)) recordRawLogState(db, state.after);
       db.exec("COMMIT");
     } catch (error) {
@@ -330,14 +361,15 @@ function expireSegments(
       throw error;
     }
   } else {
-    publishExpiration();
+    const state = publishRetention();
+    if (db) advanceRawLogState(db, state.before, state.after);
   }
-  for (const record of expired) {
+  for (const record of expired.values()) {
     const targetPath = path.join(config.home, record.path);
     if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
   }
-  if (db && isRawLogIndexed(db, config)) removeOrphanOverflow(config, db);
-  return { expired: expired.length, errors: [] };
+  if (expired.size > 0 && db && isRawLogIndexed(db, config)) removeOrphanOverflow(config, db);
+  return { expired: expired.size, errors };
 }
 
 function removeOrphanOverflow(config: LcmConfig, db: DatabaseSync): void {
@@ -499,7 +531,8 @@ function publishLegacySegment(
     byte_count: content.length,
     event_count: events.length,
     first_timestamp: events[0]?.event.timestamp ?? "1970-01-01T00:00:00.000Z",
-    last_timestamp: events.at(-1)?.event.timestamp ?? "1970-01-01T00:00:00.000Z",
+    last_timestamp: newestEventTimestamp(events.map((entry) => entry.event))
+      ?? events.at(-1)?.event.timestamp ?? "1970-01-01T00:00:00.000Z",
     sha256: hashBuffer(content),
   };
   writeSegmentFile(segmentPath, content, record.sha256);
@@ -605,14 +638,4 @@ function hashFile(filePath: string): string {
     fs.closeSync(descriptor);
   }
   return hash.digest("hex");
-}
-
-function fsyncDirectory(directory: string): void {
-  if (process.platform === "win32") return;
-  const descriptor = fs.openSync(directory, "r");
-  try {
-    fs.fsyncSync(descriptor);
-  } finally {
-    fs.closeSync(descriptor);
-  }
 }

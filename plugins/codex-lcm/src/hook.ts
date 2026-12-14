@@ -10,7 +10,7 @@ import {
   type ContextCapableHook,
   type HookStdout,
 } from "./host-profile.ts";
-import { queueMaintenance } from "./maintenance.ts";
+import { acquireMaintenanceLock, queueMaintenance } from "./maintenance.ts";
 import { shouldStoreEventOverflow, storeEventOverflow } from "./overflow.ts";
 import { sha256 } from "./redact.ts";
 import { createStorage } from "./storage.ts";
@@ -29,7 +29,6 @@ export async function runHook(args: string[]): Promise<void> {
   const repo = toolHook ? {} : resolveGitMetadata(payloadCwd);
   const eventInput = { hookEvent, rawInput, env: process.env, repo };
   const event = normalizeHookEvent(eventInput);
-  if (shouldStoreEventOverflow(config, event)) storeEventOverflow(config, event, eventInput);
   const storage = createStorage({ config });
   try {
     if (toolHook) {
@@ -37,7 +36,15 @@ export async function runHook(args: string[]): Promise<void> {
       event.repo_root = session?.repo_root;
       event.git_branch = session?.git_branch;
     }
-    storage.ingest(event);
+    const needsOverflow = shouldStoreEventOverflow(config, event);
+    const releaseMaintenanceLock = needsOverflow ? acquireMaintenanceLock(config, 5_000) : undefined;
+    if (needsOverflow && !releaseMaintenanceLock) throw new Error("Storage maintenance is running. Retry the hook.");
+    try {
+      if (needsOverflow) storeEventOverflow(config, event, eventInput);
+      storage.ingest(event);
+    } finally {
+      releaseMaintenanceLock?.();
+    }
     if (transcriptPath) {
       try {
         const report = await importCodexSessions(storage, { from: transcriptPath });
