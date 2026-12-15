@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 
+import { loadConfig } from "../src/config.ts";
 import { normalizeHookEvent } from "../src/events.ts";
-import { appendRawEvents } from "../src/raw-log.ts";
+import { runMaintenanceOnce } from "../src/maintenance.ts";
+import { appendRawEvents, appendSegmentedEvents, readAllRawLog, withRawLogLock } from "../src/raw-log.ts";
+import { readManifest } from "../src/raw-segments.ts";
 import { createStorage, type LcmStorage } from "../src/storage.ts";
 import * as storageModule from "../src/storage.ts";
 import type {
@@ -205,6 +208,31 @@ test("raw-only scoped reads keep session data isolated", () => {
     assert.equal(packed.markdown.includes("RAW-API-A-ONLY"), true);
     assert.equal(packed.markdown.includes("RAW-API-B-ONLY"), false);
     assert.deepEqual(packed.sources.map((source) => source.session_id), ["raw-api-a"]);
+  } finally {
+    storage.close();
+  }
+});
+
+test("pending legacy migration sees rotated events and skips duplicate ingestion", () => {
+  const config = loadConfig({ home: tempHome() });
+  const cwd = "/tmp/pending-migration";
+  const legacy = rawPrompt("legacy", cwd, "already migrated");
+  const unmigrated = rawPrompt("legacy", cwd, "still in the legacy log");
+  const rotated = rawPrompt("post-cutover", cwd, "rotated event");
+  const active = rawPrompt("post-cutover", cwd, "active event");
+  appendRawEvents(config.rawLogPath, [legacy, unmigrated]);
+
+  const storage = createStorage({ config });
+  try {
+    const first = runMaintenanceOnce(config, { maxSegments: 1, segmentCapBytes: 1 });
+    assert.equal(first.migrated, 1);
+    assert.equal(readManifest(config.manifestPath).migration?.complete, false);
+
+    storage.ingest(rotated);
+    withRawLogLock(config.rawLogPath, () => appendSegmentedEvents(config, [active], { segmentCapBytes: 1 }));
+
+    assert.deepEqual(storage.ingestMany([rotated]), { imported: 0, skippedDuplicate: 1, touchedSessions: [] });
+    assert.deepEqual(readAllRawLog(config), { events: [legacy, unmigrated, rotated, active], malformedLineCount: 0 });
   } finally {
     storage.close();
   }

@@ -22,6 +22,7 @@ import {
   matchesQueryText,
   queryTermHitCount,
   rankSummaryNodesForContext,
+  retainedSignalText,
   summaryNodeSearchText,
   summarySearchText,
   takeHeadTail,
@@ -39,6 +40,89 @@ const SUMMARY_LATEST_SIGNAL_LIMIT = 240;
 const SUMMARY_RECENT_EVENT_LIMIT = 40;
 const SUMMARY_SOURCE_HOOKS = "('UserPromptSubmit', 'Note', 'Stop', 'PreCompact', 'PostCompact')";
 
+type RetainedSummary = {
+  summary: SessionMemorySummary | Pick<SessionMemorySummary, "tools">;
+  leaves: SummaryNode[];
+};
+
+export function ensureRetainedSummaries(db: DatabaseSync): void {
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'retained_summaries'").get()) return;
+  db.exec("SAVEPOINT retained_upgrade");
+  try {
+    db.exec("CREATE TABLE IF NOT EXISTS retained_summaries (session_id TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL)");
+    const fullyExpiredSessions = db.prepare("SELECT session_id FROM sessions WHERE event_count = 0");
+    for (const row of fullyExpiredSessions.iterate()) {
+      const sessionId = String(row.session_id);
+      const summary = readStoredSessionSummary(db, sessionId);
+      if (!summary) continue;
+      const leaves = sessionLeaves(db, sessionId);
+      db.prepare("INSERT OR IGNORE INTO retained_summaries VALUES (?1, ?2)").run(sessionId, JSON.stringify({ summary, leaves }));
+    }
+    db.exec("RELEASE retained_upgrade");
+  } catch (error) {
+    db.exec("ROLLBACK TO retained_upgrade; RELEASE retained_upgrade");
+    throw error;
+  }
+}
+
+function sessionLeaves(db: DatabaseSync, sessionId: string): SummaryNode[] {
+  return db.prepare(`
+    SELECT * FROM summary_nodes WHERE session_id = ?1 AND source_type = 'events' ORDER BY earliest_at, node_id
+  `).all(sessionId).map(rowToSummaryNode);
+}
+
+function retainedSummary(db: DatabaseSync, sessionId: string): RetainedSummary | undefined {
+  const row = db.prepare("SELECT snapshot_json FROM retained_summaries WHERE session_id = ?1").get(sessionId);
+  return row && JSON.parse(String(row.snapshot_json));
+}
+
+export function prepareRetainedSummaries(db: DatabaseSync) {
+  ensureRetainedSummaries(db);
+  const pending = new Map<string, RetainedSummary>();
+  return {
+    add(events: readonly NormalizedEvent[]) {
+      const eligible = events.filter((event) => !isCodexLcmToolEvent(event));
+      for (const [sessionId, sessionEvents] of Map.groupBy(eligible, (event) => event.session_id)) {
+        const previous = pending.get(sessionId) ?? retainedSummary(db, sessionId);
+        const leaves = previous?.leaves ?? [];
+        const known = new Set(leaves.flatMap((leaf) => leaf.source_ids));
+        const added = uniqueSummaryEvents(sessionEvents).filter((event) => !known.has(event.event_id))
+          .sort((a, b) => a.timestamp.localeCompare(b.timestamp) || a.event_id.localeCompare(b.event_id));
+        const sources = added.filter(isSummarySourceEvent);
+        if (!added.length) continue;
+        const summary = buildSessionMemorySummary(added, previous?.summary, retainedSignalText);
+        if (!sources.length && !(previous && "session_id" in previous.summary)) {
+          if (summary.tools.length) pending.set(sessionId, { summary: { tools: summary.tools }, leaves });
+          continue;
+        }
+        for (const chunk of chunkSummaryValues(sources, SUMMARY_NODE_CHUNK_SIZE)) {
+          leaves.push(buildLeafSummaryNode(chunk, retainedSignalText));
+        }
+        pending.set(sessionId, { summary, leaves });
+      }
+    },
+    save() {
+      const save = db.prepare("INSERT OR REPLACE INTO retained_summaries VALUES (?1, ?2)");
+      for (const [sessionId, snapshot] of pending) save.run(sessionId, JSON.stringify(snapshot));
+    },
+  };
+}
+
+export function restoreRetainedSummaries(db: DatabaseSync): void {
+  const insertSession = db.prepare(`
+    INSERT OR IGNORE INTO sessions (session_id, first_seen, last_seen, cwd, repo_root, git_branch, event_count)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+  `);
+  for (const row of db.prepare("SELECT snapshot_json FROM retained_summaries").iterate()) {
+    const { summary, leaves }: RetainedSummary = JSON.parse(String(row.snapshot_json));
+    if (!("session_id" in summary)) continue;
+    const first = leaves.reduce((time, leaf) => leaf.earliest_at < time ? leaf.earliest_at : time, summary.updated_at);
+    insertSession.run(summary.session_id, first, summary.updated_at, summary.cwd, summary.repo_root ?? null, summary.git_branch ?? null);
+    writeSessionSummary(db, summary);
+    rebuildSummaryNodes(db, summary.session_id, leaves);
+  }
+}
+
 export function getSessionMemorySummary(
   db: DatabaseSync | undefined,
   rawLogPath: string,
@@ -48,6 +132,13 @@ export function getSessionMemorySummary(
     const events = readRawEvents(rawLogPath).filter((event) => event.session_id === sessionId);
     return events.length > 0 ? buildSessionMemorySummary(events) : undefined;
   }
+  return readStoredSessionSummary(db, sessionId);
+}
+
+function readStoredSessionSummary(
+  db: DatabaseSync,
+  sessionId: string,
+): SessionMemorySummary | undefined {
   const row = db.prepare(`
     SELECT session_id, updated_at, cwd, repo_root, git_branch, title, overview, topics_json,
            key_prompts_json, outcomes_json, tools_json, source_event_ids_json
@@ -301,13 +392,39 @@ export function shouldRebuildSessionMemorySummary(
 export function rebuildSessionMemorySummary(db: DatabaseSync | undefined, sessionId: string): void {
   if (!db) return;
   const events = getSummaryEventsForSession(db, sessionId);
+  const snapshot = retainedSummary(db, sessionId);
+  const sources = getAllSummarySourceEventsForSession(db, sessionId);
   if (events.length === 0) {
-    db.prepare("DELETE FROM session_summary_fts WHERE rowid IN (SELECT rowid FROM session_summaries WHERE session_id = ?1)").run(sessionId);
-    db.prepare("DELETE FROM session_summaries WHERE session_id = ?1").run(sessionId);
-    rebuildSummaryNodes(db, sessionId);
+    if (snapshot && "session_id" in snapshot.summary) {
+      writeSessionSummary(db, snapshot.summary);
+    } else {
+      db.prepare("DELETE FROM session_summary_fts WHERE rowid IN (SELECT rowid FROM session_summaries WHERE session_id = ?1)").run(sessionId);
+      db.prepare("DELETE FROM session_summaries WHERE session_id = ?1").run(sessionId);
+    }
+    rebuildSummaryNodes(db, sessionId, snapshot?.leaves ?? [], sources);
     return;
   }
-  const summary = buildSessionMemorySummary(events);
+  const live = new Set(sources.map((event) => event.event_id));
+  const expired = new Set(snapshot?.leaves.flatMap((leaf) => leaf.source_ids).filter((id) => !live.has(id)));
+  let retainedLeaves: SummaryNode[] = [];
+  if (snapshot && expired.size > 0) {
+    retainedLeaves = sessionLeaves(db, sessionId).filter((leaf) =>
+      leaf.source_ids.some((id) => expired.has(id)) && leaf.source_ids.every((id) => expired.has(id) || live.has(id)));
+    const covered = new Set(retainedLeaves.flatMap((leaf) => leaf.source_ids));
+    if (!Array.from(expired).every((id) => covered.has(id))) {
+      retainedLeaves = snapshot.leaves.filter((leaf) => leaf.source_ids.some((id) => expired.has(id)));
+    }
+  }
+  const history = snapshot && "session_id" in snapshot.summary && expired.size > 0 ? {
+    ...snapshot.summary,
+    source_event_ids: snapshot.summary.source_event_ids.filter((id) => expired.has(id)),
+  } : snapshot && { tools: snapshot.summary.tools };
+  writeSessionSummary(db, buildSessionMemorySummary(events, history));
+  rebuildSummaryNodes(db, sessionId, retainedLeaves, sources);
+}
+
+function writeSessionSummary(db: DatabaseSync, summary: SessionMemorySummary): void {
+  const sessionId = summary.session_id;
   const summaryText = summarySearchText(summary);
   db.prepare("DELETE FROM session_summary_fts WHERE rowid IN (SELECT rowid FROM session_summaries WHERE session_id = ?1)").run(sessionId);
   db.prepare(`
@@ -349,13 +466,15 @@ export function rebuildSessionMemorySummary(db: DatabaseSync | undefined, sessio
     INSERT INTO session_summary_fts (rowid, session_id, cwd, repo_root, content)
     SELECT rowid, ?1, ?2, ?3, ?4 FROM session_summaries WHERE session_id = ?1
   `).run(summary.session_id, summary.cwd, summary.repo_root ?? "", summaryText);
-  rebuildSummaryNodes(db, sessionId);
 }
 
-function rebuildSummaryNodes(db: DatabaseSync, sessionId: string): void {
-  const sourceEvents = getAllSummarySourceEventsForSession(db, sessionId);
-  let previousDepth = chunkSummaryValues(sourceEvents, SUMMARY_NODE_CHUNK_SIZE)
-    .map((events) => buildLeafSummaryNode(events));
+function rebuildSummaryNodes(db: DatabaseSync, sessionId: string, retainedLeaves: SummaryNode[], sources: NormalizedEvent[] = []): void {
+  const coveredEventIds = new Set(retainedLeaves.flatMap((node) => node.source_ids));
+  const sourceEvents = sources.filter((event) => !coveredEventIds.has(event.event_id));
+  let previousDepth = [
+    ...retainedLeaves,
+    ...chunkSummaryValues(sourceEvents, SUMMARY_NODE_CHUNK_SIZE).map((events) => buildLeafSummaryNode(events)),
+  ].sort((a, b) => a.earliest_at.localeCompare(b.earliest_at) || a.node_id.localeCompare(b.node_id));
   const nodes: SummaryNode[] = [];
   nodes.push(...previousDepth);
 

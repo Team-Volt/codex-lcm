@@ -12,7 +12,13 @@ import { recordValue, rowToSessionMemorySummary, rowToSummaryNode } from "./stor
 import { createSearchIndexTables, initializeStorageSchema } from "./storage-schema.ts";
 import { segmentStorageHealth } from "./raw-segments.ts";
 import { STORED_EVENT_JSON_SQL } from "./stored-event.ts";
-import { getSummaryBackfillSessionIds, rebuildSessionMemorySummary, shouldRebuildSessionMemorySummary } from "./storage-summaries.ts";
+import {
+  ensureRetainedSummaries,
+  getSummaryBackfillSessionIds,
+  rebuildSessionMemorySummary,
+  restoreRetainedSummaries,
+  shouldRebuildSessionMemorySummary,
+} from "./storage-summaries.ts";
 import { extractEventMetadata, extractSessionMetadata, isCodexLcmToolEvent, isSearchIndexEvent, maxNullable, scalar, summarizeSessions, countEventsByHook } from "./storage-sessions.ts";
 import type { Health, IndexCleanupReport } from "./storage-types.ts";
 import {
@@ -192,20 +198,17 @@ export function rawHealth(config: LcmConfig, indexError: string | undefined): He
 
 export function clearDerivedIndex(db: DatabaseSync): void {
   db.exec(`
-    DELETE FROM summary_node_fts WHERE rowid IN (
-      SELECT rowid FROM summary_nodes WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0)
-    );
-    DELETE FROM session_summary_fts WHERE rowid IN (
-      SELECT rowid FROM session_summaries WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0)
-    );
-    DELETE FROM summary_nodes WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0);
-    DELETE FROM session_summaries WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0);
+    DELETE FROM summary_node_fts;
+    DELETE FROM summary_nodes;
+    DELETE FROM session_summary_fts;
+    DELETE FROM session_summaries;
     DELETE FROM event_fts;
     DELETE FROM file_refs;
     DELETE FROM events;
     DELETE FROM sessions WHERE event_count <> 0;
+    DELETE FROM index_metadata;
   `);
-  db.prepare("DELETE FROM index_metadata").run();
+  restoreRetainedSummaries(db);
 }
 
 export function knownEventIds(db: DatabaseSync | undefined, rawLogPath: string, eventIds: readonly string[]): Set<string> {
@@ -300,6 +303,7 @@ export function currentRawLogState(config: LcmConfig): RawLogState {
 
 export function initializeIndex(db: DatabaseSync): void {
   const { backfillSessionMetadata } = initializeStorageSchema(db);
+  ensureRetainedSummaries(db);
   backfillExistingEventMetadata(db);
   if (backfillSessionMetadata) backfillExistingSessionMetadata(db);
   migrateSearchIndexes(db);

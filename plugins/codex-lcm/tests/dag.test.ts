@@ -7,10 +7,250 @@ import test from "node:test";
 import { loadConfig } from "../src/config.ts";
 import { normalizeHookEvent } from "../src/events.ts";
 import { runMaintenanceOnce } from "../src/maintenance.ts";
+import { appendSegmentedEvents } from "../src/raw-log.ts";
 import { createStorage } from "../src/storage.ts";
 import { initializeIndex } from "../src/storage-persistence.ts";
 import { registerStoredEventReader } from "../src/stored-event.ts";
 import { clearDerivedSummaries, tempHome } from "./helpers.ts";
+
+test("resuming a partially retained session keeps its summary and adds new evidence", () => {
+  const config = loadConfig({ home: tempHome(), env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+  const sessionId = "resumed-after-retention";
+  const event = (hookEvent: string, payload: Record<string, string>, timestamp: string) => normalizeHookEvent({
+    hookEvent,
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/resume", ...payload }),
+    env: {},
+    now: () => new Date(timestamp),
+  });
+  const archived = event("UserPromptSubmit", { prompt: "Retain the cardinal design decision" }, "2026-06-01T00:00:00.000Z");
+  const active = event("UserPromptSubmit", { prompt: "Record a surviving decision" }, "2026-08-06T00:00:00.000Z");
+  const resumed = event("UserPromptSubmit", { prompt: "Record the resumed work" }, "2026-08-06T01:00:00.000Z");
+  const outcome = event("Stop", { last_assistant_message: "The resumed work succeeded" }, "2026-08-06T02:00:00.000Z");
+  const pending = event("Stop", { last_assistant_message: "The replayed work succeeded" }, "2026-08-06T03:00:00.000Z");
+  const unrelated = event("UserPromptSubmit", {
+    session_id: "replaced-raw-session", prompt: "This obsolete text was removed from the raw log",
+  }, "2026-08-06T00:30:00.000Z");
+  const initial = createStorage({ config });
+  try {
+    initial.ingest(archived);
+  } finally {
+    initial.close();
+  }
+  appendSegmentedEvents(config, [active], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+  appendSegmentedEvents(config, [unrelated]);
+  createStorage({ config }).close();
+  assert.equal(runMaintenanceOnce(config, { now: () => new Date(active.timestamp) }).expired, 1);
+
+  const reopened = createStorage({ config });
+  try {
+    assert.equal(reopened.hasEvent(archived.event_id), false);
+    reopened.ingest(resumed);
+    reopened.ingest(outcome);
+    const summary = reopened.getSessionMemorySummary(sessionId);
+    assert.deepEqual(summary?.key_prompts, [
+      "Retain the cardinal design decision", "Record a surviving decision", "Record the resumed work",
+    ]);
+    assert.deepEqual(summary?.outcomes, ["The resumed work succeeded"]);
+    assert.equal(summary?.updated_at, outcome.timestamp);
+    const leaves = reopened.getSummaryNodesForSession(sessionId).filter((node) => node.source_type === "events");
+    const historical = leaves.find((node) => node.source_ids.includes(archived.event_id));
+    assert.ok(historical);
+    assert.deepEqual(reopened.expandMemory({ nodeId: historical.node_id }).source_events.map((item) => item.event_id), [active.event_id]);
+    assert.equal(leaves.filter((node) => node.source_ids.includes(active.event_id)).length, 1);
+    assert.ok(leaves.some((node) => node.source_ids.includes(outcome.event_id)));
+  } finally {
+    reopened.close();
+  }
+
+  fs.writeFileSync(config.rawLogPath, [active, resumed, outcome, pending].map((item) => JSON.stringify(item) + "\n").join(""));
+  const repaired = createStorage({ config });
+  try {
+    assert.equal(repaired.health().index_synchronized, true);
+    assert.equal(repaired.hasEvent(unrelated.event_id), false);
+    assert.equal(repaired.hasEvent(archived.event_id), false);
+    assert.equal(repaired.getSessionMemorySummary(unrelated.session_id), undefined);
+    const summary = repaired.getSessionMemorySummary(sessionId);
+    assert.match(summary?.title ?? "", /cardinal design decision/u);
+    assert.deepEqual(summary?.outcomes, ["The resumed work succeeded", "The replayed work succeeded"]);
+    assert.equal(summary?.updated_at, pending.timestamp);
+    assert.deepEqual(repaired.searchSessions({ query: "cardinal", limit: 5 }).map(({ session_id }) => session_id), [sessionId]);
+
+    const backdated = event("UserPromptSubmit", {
+      cwd: "/tmp/earlier-import", prompt: "Import an earlier design note",
+    }, "2026-07-01T00:00:00.000Z");
+    repaired.ingestMany([backdated]);
+    const imported = repaired.getSessionMemorySummary(sessionId);
+    assert.equal(imported?.updated_at, pending.timestamp);
+    assert.equal(imported?.cwd, "/tmp/resume");
+  } finally {
+    repaired.close();
+  }
+});
+
+function retentionPrompt(sessionId: string, prompt: string, date: string) {
+  return normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/repair", prompt }),
+    env: {},
+    now: () => new Date(date),
+  });
+}
+
+for (const keepReplacement of [true, false]) {
+  test(`repair drops obsolete evidence from a retained session ${keepReplacement ? "with" : "without"} a replacement`, () => {
+    const config = loadConfig({ home: tempHome(), env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+    const sessionId = "retained-repair";
+    const historical = retentionPrompt(sessionId, "historical", "2026-05-01");
+    const obsolete = retentionPrompt(sessionId, "obsolete", "2026-08-06");
+    const replacement = retentionPrompt(sessionId, "replacement", "2026-08-07");
+    createStorage({ config }).close();
+    appendSegmentedEvents(config, [historical, obsolete], { segmentCapBytes: 1 });
+    createStorage({ config }).close();
+    assert.equal(runMaintenanceOnce(config, { now: () => new Date(replacement.timestamp) }).expired, 1);
+
+    fs.writeFileSync(config.rawLogPath, keepReplacement ? JSON.stringify(replacement) + "\n" : "");
+    const repaired = createStorage({ config });
+    try {
+      assert.equal(repaired.health().index_synchronized, true);
+      assert.equal(repaired.hasEvent(obsolete.event_id), false);
+      const summary = repaired.getSessionMemorySummary(sessionId);
+      assert.deepEqual(summary?.key_prompts, keepReplacement ? ["historical", "replacement"] : ["historical"]);
+      const expected = keepReplacement ? [historical.event_id, replacement.event_id] : [historical.event_id];
+      assert.deepEqual(summary?.source_event_ids, expected);
+      const leaves = repaired.getSummaryNodesForSession(sessionId).filter((node) => node.source_type === "events");
+      assert.deepEqual(leaves.flatMap((node) => node.source_ids).sort(), expected.sort());
+      assert.deepEqual(repaired.searchSessions({ query: "obsolete", limit: 5 }), []);
+      assert.equal(repaired.searchSessions({ query: "historical", limit: 5 }).length, 1);
+    } finally {
+      repaired.close();
+    }
+  });
+}
+
+test("repair keeps bounded history across retention cycles and partial source replay", () => {
+  const config = loadConfig({ home: tempHome(), env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+  const sessionId = "retention-cycles";
+  const first = retentionPrompt(sessionId, "first decision " + "x".repeat(1000) + "unsampled-tail", "2026-05-01");
+  const second = retentionPrompt(sessionId, "second decision", "2026-07-01");
+  const obsolete = retentionPrompt(sessionId, "obsolete", "2026-09-01");
+  createStorage({ config }).close();
+  appendSegmentedEvents(config, [first]);
+  for (const boundary of [second, obsolete]) {
+    appendSegmentedEvents(config, [boundary], { segmentCapBytes: 1 });
+    createStorage({ config }).close();
+    assert.equal(runMaintenanceOnce(config, { now: () => new Date(boundary.timestamp) }).expired, 1);
+  }
+
+  fs.writeFileSync(config.rawLogPath, JSON.stringify(second) + "\n");
+  const repaired = createStorage({ config });
+  try {
+    const summary = repaired.getSessionMemorySummary(sessionId);
+    assert.deepEqual(summary?.source_event_ids, [first.event_id, second.event_id]);
+    const nodes = repaired.getSummaryNodesForSession(sessionId);
+    const leaves = nodes.filter((node) => node.source_type === "events");
+    assert.deepEqual(leaves.flatMap((node) => node.source_ids), [first.event_id, second.event_id]);
+    assert.doesNotMatch(JSON.stringify({ summary, nodes }), /unsampled-tail/u);
+  } finally {
+    repaired.close();
+  }
+});
+
+test("repair keeps tool names from expired segments without adding tool events to leaves", () => {
+  const config = loadConfig({ home: tempHome(), env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+  const sessionId = "retained-tools";
+  const prompt = retentionPrompt(sessionId, "historical", "2026-05-01");
+  const tool = normalizeHookEvent({
+    hookEvent: "PostToolUse",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/repair", tool_name: "Bash" }),
+    env: {},
+    now: () => new Date("2026-05-02"),
+  });
+  const active = retentionPrompt("other", "obsolete", "2026-08-01");
+  const earlierTool = normalizeHookEvent({
+    hookEvent: "PostToolUse",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/repair", tool_name: "Read" }),
+    env: {},
+    now: () => new Date("2026-04-30"),
+  });
+  createStorage({ config }).close();
+  appendSegmentedEvents(config, [earlierTool, prompt, tool, active], { segmentCapBytes: 1 });
+  createStorage({ config }).close();
+  assert.equal(runMaintenanceOnce(config, { now: () => new Date(active.timestamp) }).expired, 3);
+  fs.writeFileSync(config.rawLogPath, "");
+  const repaired = createStorage({ config });
+  try {
+    assert.deepEqual(repaired.getSessionMemorySummary(sessionId)?.tools, ["Read", "Bash"]);
+    assert.deepEqual(repaired.getSummaryNodesForSession(sessionId).flatMap((node) => node.source_ids), [prompt.event_id]);
+    assert.equal(repaired.searchSessions({ query: "Bash", limit: 5 }).length, 1);
+  } finally {
+    repaired.close();
+  }
+});
+
+test("summary leaves keep evidence outside a session sample filled with heartbeats", () => {
+  const storage = createStorage({ home: tempHome() });
+  try {
+    const events = Array.from({ length: 361 }, (_, index) => retentionPrompt(
+      "sparse", index === 120 ? "middle evidence" : `<heartbeat> hidden ${index}`,
+      new Date(Date.UTC(2026, 0, 1) + index).toISOString(),
+    ));
+    storage.ingestMany(events);
+    const nodes = storage.getSummaryNodesForSession("sparse");
+    assert.deepEqual(nodes.flatMap((node) => node.source_ids), [events[120].event_id]);
+  } finally {
+    storage.close();
+  }
+});
+
+test("the first new prompt refreshes a fully retained session without replacing its history", () => {
+  const config = loadConfig({ home: tempHome(), env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+  const archived = normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: "fully-retained", cwd: "/tmp/resume", prompt: "Original design decision" }),
+    env: {},
+    now: () => new Date("2026-06-01T00:00:00.000Z"),
+  });
+  const old = createStorage({ config });
+  try {
+    old.ingest(archived);
+  } finally {
+    old.close();
+  }
+  const boundary = normalizeHookEvent({
+    hookEvent: "SessionStart",
+    rawInput: JSON.stringify({ session_id: "different-session", cwd: "/tmp/resume" }),
+    env: {},
+    now: () => new Date("2026-08-06T00:00:00.000Z"),
+  });
+  appendSegmentedEvents(config, [boundary], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+  createStorage({ config }).close();
+  assert.equal(runMaintenanceOnce(config, { now: () => new Date(boundary.timestamp) }).expired, 1);
+
+  const resumed = createStorage({ config });
+  try {
+    assert.deepEqual(resumed.getSession("fully-retained").events, []);
+    ingest(resumed, "UserPromptSubmit", {
+      session_id: "fully-retained", cwd: "/tmp/resume", prompt: "Continue the design review",
+    }, "2026-08-06T01:00:00.000Z");
+    assert.deepEqual(resumed.getSessionMemorySummary("fully-retained")?.key_prompts, [
+      "Original design decision", "Continue the design review",
+    ]);
+  } finally {
+    resumed.close();
+  }
+
+  appendSegmentedEvents(config, [archived]);
+  const replayed = createStorage({ config });
+  try {
+    const liveIds = replayed.getSession("fully-retained").events.map((item) => item.event_id);
+    assert.equal(liveIds.length, 2);
+    const leaves = replayed.getSummaryNodesForSession("fully-retained").filter((node) => node.source_type === "events");
+    assert.equal(leaves.length, 1);
+    assert.deepEqual(new Set(leaves[0].source_ids), new Set(liveIds));
+  } finally {
+    replayed.close();
+  }
+});
 
 test("derives sessions, turns, events, tool pairs, and checkpoints as a bounded DAG", () => {
   const home = tempHome();

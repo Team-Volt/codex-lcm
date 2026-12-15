@@ -72,6 +72,16 @@ The default retention policy is unlimited. A positive
 `CODEX_LCM_RETENTION_DAYS` in `~/.codex-lcm/.env` expires closed raw segments,
 detailed event rows, and orphan overflow files. Session and summary rows remain.
 
+When retention expires an archive, SQLite keeps a separate summary of the
+expired sources and their leaf nodes. An index repair combines that history
+with the current raw events. This lets repair discard an obsolete live prompt
+even when it shared a summary with an expired prompt. The retained summaries
+cannot restore the full raw events.
+
+On upgrade, SQLite copies summaries for sessions with zero remaining events.
+Older indexes lack source-level expiry records for partially expired sessions.
+Rebuilding those sessions can discard older text that no longer has a raw source.
+
 SQLite tables:
 
 - `sessions`
@@ -79,6 +89,7 @@ SQLite tables:
 - `event_fts`
 - `session_summaries`
 - `session_summary_fts`
+- `retained_summaries`
 - `summary_nodes`
 - `summary_node_fts`
 - `file_refs`

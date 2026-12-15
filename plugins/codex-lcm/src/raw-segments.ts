@@ -45,6 +45,14 @@ export function readManifest(manifestPath: string): SegmentManifest {
   }
 }
 
+export class ManifestDirectorySyncError extends Error {
+  constructor(cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`Segment manifest was published but its directory could not be synced: ${detail}`, { cause });
+    this.name = "ManifestDirectorySyncError";
+  }
+}
+
 export function writeManifestAtomic(manifestPath: string, manifest: SegmentManifest): void {
   const serialized = JSON.stringify(validateManifest(manifest));
   const directory = path.dirname(manifestPath);
@@ -58,7 +66,11 @@ export function writeManifestAtomic(manifestPath: string, manifest: SegmentManif
     fs.closeSync(descriptor);
   }
   fs.renameSync(temporaryPath, manifestPath);
-  fsyncDirectory(directory);
+  try {
+    fsyncDirectory(directory);
+  } catch (error) {
+    throw new ManifestDirectorySyncError(error);
+  }
 }
 
 export function nextSegmentId(manifest: SegmentManifest): string {

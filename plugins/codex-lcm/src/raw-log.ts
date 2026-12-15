@@ -7,7 +7,15 @@ import { gunzipSync } from "node:zlib";
 import { loadConfig, type LcmConfig } from "./config.ts";
 import { parsePersistedEvent } from "./event-codec.ts";
 import type { NormalizedEvent } from "./events.ts";
-import { nextSegmentId, readManifest, segmentStoreState, writeManifestAtomic, type SegmentRecord } from "./raw-segments.ts";
+import {
+  fsyncDirectory,
+  ManifestDirectorySyncError,
+  nextSegmentId,
+  readManifest,
+  segmentStoreState,
+  writeManifestAtomic,
+  type SegmentRecord,
+} from "./raw-segments.ts";
 
 export type RawLogReadResult = {
   readonly events: NormalizedEvent[];
@@ -154,12 +162,12 @@ export function* readAllRawEvents(config: LcmConfig): Generator<NormalizedEvent>
 
 export function* readAllLocatedRawEvents(config: LcmConfig, onMalformedLine?: () => void): Generator<LocatedRawEvent> {
   const manifest = readManifest(config.manifestPath);
-  if (manifest.migration?.complete === false) {
-    for (const event of readRawFileEvents(relativeStorePath(config, manifest.migration.legacy_path), onMalformedLine)) yield { event };
-    yield* readActiveRawEvents(config, onMalformedLine);
-    return;
+  const migration = manifest.migration;
+  if (migration?.complete === false) {
+    for (const event of readRawFileEvents(relativeStorePath(config, migration.legacy_path), onMalformedLine)) yield { event };
   }
   for (const record of manifest.segments) {
+    if (migration?.complete === false && record.id.startsWith("legacy-")) continue;
     yield* readSegmentLocatedEvents(config, record, onMalformedLine);
   }
   yield* readActiveRawEvents(config, onMalformedLine);
@@ -172,23 +180,10 @@ export function* readActiveRawEvents(config: LcmConfig, onMalformedLine?: () => 
 export function readAllRawLog(config: LcmConfig): RawLogReadResult {
   const events: NormalizedEvent[] = [];
   let malformedLineCount = 0;
-  const manifest = readManifest(config.manifestPath);
-  if (manifest.migration?.complete === false) {
-    const legacy = readRawLog(relativeStorePath(config, manifest.migration.legacy_path));
-    const active = readRawLog(config.rawLogPath);
-    return {
-      events: [...legacy.events, ...active.events],
-      malformedLineCount: legacy.malformedLineCount + active.malformedLineCount,
-    };
+  for (const { event } of readAllLocatedRawEvents(config, () => { malformedLineCount += 1; })) {
+    events.push(event);
   }
-  for (const record of manifest.segments) {
-    const result = readSegmentLog(config, record);
-    events.push(...result.events);
-    malformedLineCount += result.malformedLineCount;
-  }
-  const active = readRawLog(config.rawLogPath);
-  events.push(...active.events);
-  return { events, malformedLineCount: malformedLineCount + active.malformedLineCount };
+  return { events, malformedLineCount };
 }
 
 export function readLocatedEvent(config: LcmConfig, location: RawEventLocation): NormalizedEvent {
@@ -349,6 +344,8 @@ function rotateActiveRawLog(config: LcmConfig): void {
   fsyncPath(config.rawLogPath, true);
   fs.renameSync(config.rawLogPath, destinationPath);
   try {
+    fsyncDirectory(config.segmentsDir);
+    fsyncDirectory(config.home);
     writeManifestAtomic(config.manifestPath, {
       ...manifest,
       segments: [...manifest.segments, {
@@ -362,9 +359,8 @@ function rotateActiveRawLog(config: LcmConfig): void {
         sha256: summary.sha256,
       }],
     });
-    if (process.platform !== "win32") fsyncPath(config.home);
   } catch (error) {
-    fs.renameSync(destinationPath, config.rawLogPath);
+    if (!(error instanceof ManifestDirectorySyncError)) fs.renameSync(destinationPath, config.rawLogPath);
     throw error;
   }
 }
@@ -394,11 +390,11 @@ function* readSegmentLocatedEvents(
   yield* readRawBufferLocatedEvents(readVerifiedSegmentContent(targetPath, record), record.id, onMalformedLine);
 }
 
-function readSegmentLog(config: LcmConfig, record: SegmentRecord): RawLogReadResult {
-  const targetPath = segmentPath(config, record);
-  if (record.compressed) return parseRawBuffer(readVerifiedSegmentContent(targetPath, record));
-  verifyPlainSegment(targetPath, record);
-  return readRawLog(targetPath);
+export function readSegmentLog(config: LcmConfig, record: SegmentRecord): RawLogReadResult {
+  let malformedLineCount = 0;
+  const located = readSegmentLocatedEvents(config, record, () => { malformedLineCount += 1; });
+  const events = Array.from(located, ({ event }) => event);
+  return { events, malformedLineCount };
 }
 
 function verifyPlainSegment(targetPath: string, record: SegmentRecord): void {
@@ -420,18 +416,6 @@ function verifySegmentChecksum(record: SegmentRecord, bytes: number, digest: str
   }
 }
 
-function parseRawBuffer(content: Buffer): RawLogReadResult {
-  const events: NormalizedEvent[] = [];
-  let malformedLineCount = 0;
-  for (const line of content.toString("utf8").split(/\r?\n/u)) {
-    if (line.trim().length === 0) continue;
-    const event = parsePersistedEvent(line);
-    if (event) events.push(event);
-    else malformedLineCount += 1;
-  }
-  return { events, malformedLineCount };
-}
-
 function relativeStorePath(config: LcmConfig, relativePath: string): string {
   const targetPath = path.resolve(config.home, relativePath);
   const relative = path.relative(config.home, targetPath);
@@ -451,14 +435,19 @@ function summarizeRawFile(rawLogPath: string): {
   const stat = fs.statSync(rawLogPath);
   const events = readRawLog(rawLogPath).events;
   const first = events[0];
-  const last = events.at(-1);
   return {
     byteCount: stat.size,
     eventCount: events.length,
     firstTimestamp: first?.timestamp ?? "1970-01-01T00:00:00.000Z",
-    lastTimestamp: last?.timestamp ?? "1970-01-01T00:00:00.000Z",
+    lastTimestamp: newestEventTimestamp(events) ?? events.at(-1)?.timestamp ?? "1970-01-01T00:00:00.000Z",
     sha256: hashRawFile(rawLogPath),
   };
+}
+
+export function newestEventTimestamp(events: readonly NormalizedEvent[]): string | undefined {
+  let newest = Number.NEGATIVE_INFINITY;
+  for (const event of events) newest = Math.max(newest, Date.parse(event.timestamp));
+  return Number.isFinite(newest) ? new Date(newest).toISOString() : undefined;
 }
 
 function hashRawFile(rawLogPath: string): string {

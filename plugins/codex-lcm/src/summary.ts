@@ -285,11 +285,15 @@ export function summarySearchText(summary: SessionMemorySummary): string {
   ].join("\n");
 }
 
-export function buildLeafSummaryNode(events: NormalizedEvent[]): SummaryNode {
+export function retainedSignalText(event: NormalizedEvent): string {
+  return truncateText(eventSignalText(event), 180);
+}
+
+export function buildLeafSummaryNode(events: NormalizedEvent[], signalText = eventSignalText): SummaryNode {
   const sorted = [...events].sort((a, b) => a.timestamp.localeCompare(b.timestamp) || a.event_id.localeCompare(b.event_id));
   const first = sorted[0];
   const latest = sorted.at(-1) ?? first;
-  const signals = sorted.map(eventSignalText).filter((text) => text.length > 0);
+  const signals = sorted.map(signalText).filter((text) => text.length > 0);
   const topics = extractTopics(signals);
   const summaryText = [
     `D0 leaf summary covering ${sorted.length} high-signal events.`,
@@ -321,7 +325,7 @@ export function buildLeafSummaryNode(events: NormalizedEvent[]): SummaryNode {
 export function buildCondensedSummaryNode(nodes: SummaryNode[], depth: number): SummaryNode {
   const sorted = [...nodes].sort((a, b) => a.earliest_at.localeCompare(b.earliest_at) || a.node_id.localeCompare(b.node_id));
   const first = sorted[0];
-  const latest = sorted.at(-1) ?? first;
+  const latest = sorted.reduce((latest, node) => node.latest_at >= latest.latest_at ? node : latest, first);
   const topics = extractTopics(sorted.map((node) => node.topics.join(" ")));
   const sourceIds = sorted.map((node) => node.node_id);
   const sourceEventIds = uniqueStrings(sorted.flatMap((node) => node.source_event_ids));
@@ -351,35 +355,44 @@ export function buildCondensedSummaryNode(nodes: SummaryNode[], depth: number): 
   };
 }
 
-export function buildSessionMemorySummary(events: NormalizedEvent[]): SessionMemorySummary {
+export function buildSessionMemorySummary(
+  events: NormalizedEvent[],
+  history?: SessionMemorySummary | Pick<SessionMemorySummary, "tools">,
+  signalText = eventSignalText,
+): SessionMemorySummary {
+  const retained = history && "session_id" in history ? history : undefined;
   const sorted = [...events].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
   const summaryEvents = sorted.filter(isSummarySourceEvent);
-  const sessionId = sorted[0]?.session_id ?? "";
+  const sessionId = sorted[0]?.session_id ?? retained?.session_id ?? "";
   const latest = sorted.at(-1);
-  const prompts = summaryEvents
+  const livePrompts = summaryEvents
     .filter((event) => event.hook_event === "UserPromptSubmit" || event.hook_event === "Note")
-    .map(eventSignalText)
+    .map(signalText)
     .filter((text) => text.length > 0);
-  const outcomes = summaryEvents
+  const liveOutcomes = summaryEvents
     .filter((event) => event.hook_event === "Stop" || event.hook_event === "PreCompact" || event.hook_event === "PostCompact")
-    .map(eventSignalText)
+    .map(signalText)
     .filter((text) => text.length > 0);
-  const tools = uniqueStrings(sorted
+  const prompts = prependRetainedSignals(retained?.key_prompts, livePrompts);
+  const outcomes = prependRetainedSignals(retained?.outcomes, liveOutcomes);
+  const tools = uniqueStrings([...(history?.tools ?? []), ...sorted
     .map((event) => event.tool_name || stringField(event.payload.tool_name) || stringField(event.payload.toolName))
-    .filter((tool): tool is string => typeof tool === "string" && tool.length > 0 && !tool.startsWith("mcp__codex_lcm__")))
+    .filter((tool): tool is string => typeof tool === "string" && tool.length > 0 && !tool.startsWith("mcp__codex_lcm__"))])
     .slice(0, 8);
   const signalTexts = [...prompts, ...outcomes];
   const topics = extractTopics(signalTexts);
-  const title = titleFromText(prompts[0] || outcomes[0] || latest?.hook_event || "Codex session");
+  const title = retained?.title ?? titleFromText(prompts[0] || outcomes[0] || latest?.hook_event || "Codex session");
   const overview = overviewFromSignals(prompts, outcomes);
-  const sourceEventIds = summaryEvents
-    .map((event) => event.event_id);
+  const sourceEventIds = [...(retained?.source_event_ids ?? []), ...summaryEvents.map((event) => event.event_id)];
+  const latestMetadata = retained && (!latest || retained.updated_at > latest.timestamp) ? retained : undefined;
+  const repoRoot = latestMetadata?.repo_root ?? latest?.repo_root ?? retained?.repo_root ?? sorted[0]?.repo_root;
+  const gitBranch = latestMetadata?.git_branch ?? latest?.git_branch ?? retained?.git_branch ?? sorted[0]?.git_branch;
   return {
     session_id: sessionId,
-    updated_at: latest?.timestamp ?? new Date(0).toISOString(),
-    cwd: latest?.cwd ?? sorted[0]?.cwd ?? "",
-    ...(latest?.repo_root ? { repo_root: latest.repo_root } : sorted[0]?.repo_root ? { repo_root: sorted[0].repo_root } : {}),
-    ...(latest?.git_branch ? { git_branch: latest.git_branch } : sorted[0]?.git_branch ? { git_branch: sorted[0].git_branch } : {}),
+    updated_at: latestMetadata?.updated_at ?? latest?.timestamp ?? new Date(0).toISOString(),
+    cwd: latestMetadata?.cwd ?? latest?.cwd ?? sorted[0]?.cwd ?? "",
+    ...(repoRoot ? { repo_root: repoRoot } : {}),
+    ...(gitBranch ? { git_branch: gitBranch } : {}),
     title,
     overview,
     topics,
@@ -390,6 +403,12 @@ export function buildSessionMemorySummary(events: NormalizedEvent[]): SessionMem
       ? takeHeadTail(sourceEventIds, SUMMARY_SOURCE_EVENT_LIMIT, Math.ceil(SUMMARY_SOURCE_EVENT_LIMIT / 2))
       : takeHeadTail(sorted.map((event) => event.event_id), 6, 3),
   };
+}
+
+function prependRetainedSignals(retained: string[] | undefined, live: string[]): string[] {
+  if (!retained?.length) return live;
+  const liveSamples = new Set(live.map((text) => truncateText(text, 120)));
+  return [...retained.filter((sample) => !liveSamples.has(sample)), ...live];
 }
 
 export function eventSignalText(event: NormalizedEvent): string {

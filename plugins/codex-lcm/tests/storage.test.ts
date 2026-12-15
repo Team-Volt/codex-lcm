@@ -178,6 +178,40 @@ test("rotates active raw log before a record exceeds the configured cap", () => 
   assert.deepEqual(readJsonl(config.rawLogPath), [next]);
 });
 
+for (const failurePhase of ["before", "after"]) {
+  test(`rotation preserves readable events when manifest fsync fails ${failurePhase} publication`, { skip: process.platform === "win32" }, (t) => {
+    const home = tempHome();
+    const config = loadConfig({ home, env: {} });
+    const event = (prompt: string) => normalizeHookEvent({
+      hookEvent: "UserPromptSubmit", rawInput: JSON.stringify({ session_id: "rotation-fsync", prompt }), env: {}, now,
+    });
+    const seed = event("already stored");
+    const next = event("retry this");
+    appendSegmentedEvents(config, [seed]);
+    const options = { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 };
+
+    const originalFsync = fs.fsyncSync;
+    const sync = t.mock.method(fs, "fsyncSync", (descriptor: number) => {
+      const stats = fs.fstatSync(descriptor);
+      const failingFile = failurePhase === "before" && fs.existsSync(`${config.manifestPath}.tmp`)
+        && stats.ino === fs.statSync(`${config.manifestPath}.tmp`).ino;
+      const failingDirectory = failurePhase === "after" && fs.existsSync(config.manifestPath)
+        && stats.ino === fs.statSync(config.segmentsDir).ino;
+      if (failingFile || failingDirectory) throw new Error("forced manifest fsync failure");
+      originalFsync(descriptor);
+    });
+    try {
+      assert.throws(() => appendSegmentedEvents(config, [next], options), /forced manifest fsync failure/u);
+    } finally {
+      sync.mock.restore();
+    }
+
+    assert.deepEqual([...readAllRawEvents(config)], [seed]);
+    appendSegmentedEvents(config, [next], options);
+    assert.deepEqual([...readAllRawEvents(config)], [seed, next]);
+  });
+}
+
 test("batched raw appends sync once and retain exact locators after an unterminated line", (t) => {
   const home = tempHome();
   const config = loadConfig({ home, env: {} });
@@ -668,6 +702,44 @@ test("repair preserves the expired portion of a partially retained session summa
     repaired.close();
   }
 });
+
+for (const oldManifest of [false, true]) {
+  test(`retention keeps fresh events ahead of older imports in ${oldManifest ? "existing" : "new"} archives`, () => {
+    const home = tempHome();
+    const config = loadConfig({ home, env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+    const event = (prompt: string, timestamp: string) => normalizeHookEvent({
+      hookEvent: "UserPromptSubmit",
+      rawInput: JSON.stringify({ session_id: "mixed-timestamps", prompt }),
+      env: {},
+      now: () => new Date(timestamp),
+    });
+    const oldest = event("oldest event", "2026-05-01T00:00:00.000Z");
+    const fresh = event("fresh event", "2026-08-05T00:00:00.000Z");
+    const imported = event("older import", "2026-06-01T00:00:00.000Z");
+    const active = event("active event", "2026-08-06T00:00:00.000Z");
+    createStorage({ config }).close();
+    appendSegmentedEvents(config, [oldest, fresh, imported]);
+    appendSegmentedEvents(config, [active], { segmentCapBytes: fs.statSync(config.rawLogPath).size + 1 });
+    createStorage({ config }).close();
+
+    if (oldManifest) {
+      const withoutRetention = loadConfig({ home, env: {} });
+      assert.equal(runMaintenanceOnce(withoutRetention).compressed, 1);
+      const manifest = readManifest(config.manifestPath);
+      manifest.segments[0].last_timestamp = imported.timestamp;
+      writeManifestAtomic(config.manifestPath, manifest);
+    }
+
+    const report = runMaintenanceOnce(config, { now: () => new Date(active.timestamp) });
+    assert.deepEqual(report.errors, []);
+    assert.equal(report.expired, 0);
+    assert.deepEqual([...readAllRawEvents(config)], [oldest, fresh, imported, active]);
+    assert.equal(readManifest(config.manifestPath).segments[0].last_timestamp, fresh.timestamp);
+    const later = runMaintenanceOnce(config, { now: () => new Date("2026-09-05T00:00:00.000Z") });
+    assert.equal(later.expired, 1);
+    assert.deepEqual([...readAllRawEvents(config)], [active]);
+  });
+}
 
 test("invalid retention configuration blocks source deletion", () => {
   const home = tempHome();

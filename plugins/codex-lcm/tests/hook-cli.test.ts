@@ -6,7 +6,12 @@ import path from "node:path";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 
+import { loadConfig } from "../src/config.ts";
 import { decodePersistedEvent } from "../src/event-codec.ts";
+import { normalizeHookEvent } from "../src/events.ts";
+import { overflowReferenceFromEvent, readOverflowContent } from "../src/overflow.ts";
+import { appendSegmentedEvents } from "../src/raw-log.ts";
+import { createStorage } from "../src/storage.ts";
 import { assertCliOk, clearDerivedSummaries, readJsonl, runCli, tempHome } from "./helpers.ts";
 
 type HookAdditionalContextOutput = {
@@ -274,6 +279,60 @@ test("hook command preserves truncated large tool output below the input overflo
   const overflowPath = event.payload.overflow_ref?.path ?? "";
   assert.equal(fs.existsSync(overflowPath), true);
   assert.match(fs.readFileSync(overflowPath, "utf8"), new RegExp(marker, "u"));
+});
+
+test("retention preserves a hook overflow payload published before its event", () => {
+  const home = tempHome();
+  const env = { CODEX_LCM_HOME: home, CODEX_LCM_RETENTION_DAYS: "1", CODEX_LCM_MAINTENANCE_WORKER: "1" };
+  const config = loadConfig({ env });
+  const marker = "overflow-hook-retention-marker";
+  const preload = path.join(home, "maintain-after-overflow.mjs");
+  const reportPath = path.join(home, "during-hook-retention.json");
+  try {
+    const oldEvent = (id: string) => normalizeHookEvent({
+      hookEvent: "UserPromptSubmit",
+      rawInput: JSON.stringify({ session_id: id, cwd: home, prompt: id }),
+      now: () => new Date("2000-01-01T00:00:00Z"),
+    });
+    appendSegmentedEvents(config, [oldEvent("archived"), oldEvent("active")], { segmentCapBytes: 1 });
+    createStorage({ config }).close();
+    fs.writeFileSync(preload, `
+      import assert from "node:assert/strict";
+      import { spawnSync } from "node:child_process";
+      import fs from "node:fs";
+      import path from "node:path";
+      const rename = fs.renameSync;
+      fs.renameSync = (source, target) => {
+        rename(source, target);
+        if (typeof target !== "string" || path.dirname(target) !== path.join(process.env.CODEX_LCM_HOME, "overflow")) return;
+        const result = spawnSync(process.execPath, ["--no-warnings", "bin/codex-lcm", "maintain", "--once"], {
+          encoding: "utf8", timeout: 5_000,
+        });
+        assert.equal(result.status, 0, result.stderr);
+        fs.writeFileSync(${JSON.stringify(reportPath)}, result.stdout);
+      };
+    `);
+
+    const result = spawnSync(process.execPath, ["--no-warnings", "--import", preload, "bin/codex-lcm", "hook", "PostToolUse"], {
+      input: JSON.stringify({ session_id: "live-overflow", cwd: home, tool_name: "build", tool_response: `${"x".repeat(70 * 1024)}${marker}` }),
+      encoding: "utf8", timeout: 10_000, env: { ...process.env, ...env },
+    });
+    assertCliOk(result);
+    const duringHook = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+    const afterHook = runCli(["maintain", "--once"], { env });
+    assertCliOk(afterHook);
+    assert.equal(duringHook.expired + JSON.parse(afterHook.stdout).expired, 1);
+
+    const event = fs.readFileSync(config.rawLogPath, "utf8").trim().split("\n")
+      .map(decodePersistedEvent).find(({ session_id }) => session_id === "live-overflow");
+    assert.ok(event);
+    const reference = overflowReferenceFromEvent(event);
+    assert.ok(reference);
+    const tail = readOverflowContent({ overflowDir: config.overflowDir, reference, offset: 64 * 1024 });
+    assert.match(tail.content, new RegExp(marker, "u"));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("hook command still rejects input above the overflow safety ceiling", () => {
