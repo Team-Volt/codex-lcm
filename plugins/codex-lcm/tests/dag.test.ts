@@ -87,6 +87,121 @@ test("resuming a partially retained session keeps its summary and adds new evide
   }
 });
 
+function retentionPrompt(sessionId: string, prompt: string, date: string) {
+  return normalizeHookEvent({
+    hookEvent: "UserPromptSubmit",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/repair", prompt }),
+    env: {},
+    now: () => new Date(date),
+  });
+}
+
+for (const keepReplacement of [true, false]) {
+  test(`repair drops obsolete evidence from a retained session ${keepReplacement ? "with" : "without"} a replacement`, () => {
+    const config = loadConfig({ home: tempHome(), env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+    const sessionId = "retained-repair";
+    const historical = retentionPrompt(sessionId, "historical", "2026-05-01");
+    const obsolete = retentionPrompt(sessionId, "obsolete", "2026-08-06");
+    const replacement = retentionPrompt(sessionId, "replacement", "2026-08-07");
+    createStorage({ config }).close();
+    appendSegmentedEvents(config, [historical, obsolete], { segmentCapBytes: 1 });
+    createStorage({ config }).close();
+    assert.equal(runMaintenanceOnce(config, { now: () => new Date(replacement.timestamp) }).expired, 1);
+
+    fs.writeFileSync(config.rawLogPath, keepReplacement ? JSON.stringify(replacement) + "\n" : "");
+    const repaired = createStorage({ config });
+    try {
+      assert.equal(repaired.health().index_synchronized, true);
+      assert.equal(repaired.hasEvent(obsolete.event_id), false);
+      const summary = repaired.getSessionMemorySummary(sessionId);
+      assert.deepEqual(summary?.key_prompts, keepReplacement ? ["historical", "replacement"] : ["historical"]);
+      const expected = keepReplacement ? [historical.event_id, replacement.event_id] : [historical.event_id];
+      assert.deepEqual(summary?.source_event_ids, expected);
+      const leaves = repaired.getSummaryNodesForSession(sessionId).filter((node) => node.source_type === "events");
+      assert.deepEqual(leaves.flatMap((node) => node.source_ids).sort(), expected.sort());
+      assert.deepEqual(repaired.searchSessions({ query: "obsolete", limit: 5 }), []);
+      assert.equal(repaired.searchSessions({ query: "historical", limit: 5 }).length, 1);
+    } finally {
+      repaired.close();
+    }
+  });
+}
+
+test("repair keeps bounded history across retention cycles and partial source replay", () => {
+  const config = loadConfig({ home: tempHome(), env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+  const sessionId = "retention-cycles";
+  const first = retentionPrompt(sessionId, "first decision " + "x".repeat(1000) + "unsampled-tail", "2026-05-01");
+  const second = retentionPrompt(sessionId, "second decision", "2026-07-01");
+  const obsolete = retentionPrompt(sessionId, "obsolete", "2026-09-01");
+  createStorage({ config }).close();
+  appendSegmentedEvents(config, [first]);
+  for (const boundary of [second, obsolete]) {
+    appendSegmentedEvents(config, [boundary], { segmentCapBytes: 1 });
+    createStorage({ config }).close();
+    assert.equal(runMaintenanceOnce(config, { now: () => new Date(boundary.timestamp) }).expired, 1);
+  }
+
+  fs.writeFileSync(config.rawLogPath, JSON.stringify(second) + "\n");
+  const repaired = createStorage({ config });
+  try {
+    const summary = repaired.getSessionMemorySummary(sessionId);
+    assert.deepEqual(summary?.source_event_ids, [first.event_id, second.event_id]);
+    const nodes = repaired.getSummaryNodesForSession(sessionId);
+    const leaves = nodes.filter((node) => node.source_type === "events");
+    assert.deepEqual(leaves.flatMap((node) => node.source_ids), [first.event_id, second.event_id]);
+    assert.doesNotMatch(JSON.stringify({ summary, nodes }), /unsampled-tail/u);
+  } finally {
+    repaired.close();
+  }
+});
+
+test("repair keeps tool names from expired segments without adding tool events to leaves", () => {
+  const config = loadConfig({ home: tempHome(), env: { CODEX_LCM_RETENTION_DAYS: "30" } });
+  const sessionId = "retained-tools";
+  const prompt = retentionPrompt(sessionId, "historical", "2026-05-01");
+  const tool = normalizeHookEvent({
+    hookEvent: "PostToolUse",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/repair", tool_name: "Bash" }),
+    env: {},
+    now: () => new Date("2026-05-02"),
+  });
+  const active = retentionPrompt("other", "obsolete", "2026-08-01");
+  const earlierTool = normalizeHookEvent({
+    hookEvent: "PostToolUse",
+    rawInput: JSON.stringify({ session_id: sessionId, cwd: "/tmp/repair", tool_name: "Read" }),
+    env: {},
+    now: () => new Date("2026-04-30"),
+  });
+  createStorage({ config }).close();
+  appendSegmentedEvents(config, [earlierTool, prompt, tool, active], { segmentCapBytes: 1 });
+  createStorage({ config }).close();
+  assert.equal(runMaintenanceOnce(config, { now: () => new Date(active.timestamp) }).expired, 3);
+  fs.writeFileSync(config.rawLogPath, "");
+  const repaired = createStorage({ config });
+  try {
+    assert.deepEqual(repaired.getSessionMemorySummary(sessionId)?.tools, ["Read", "Bash"]);
+    assert.deepEqual(repaired.getSummaryNodesForSession(sessionId).flatMap((node) => node.source_ids), [prompt.event_id]);
+    assert.equal(repaired.searchSessions({ query: "Bash", limit: 5 }).length, 1);
+  } finally {
+    repaired.close();
+  }
+});
+
+test("summary leaves keep evidence outside a session sample filled with heartbeats", () => {
+  const storage = createStorage({ home: tempHome() });
+  try {
+    const events = Array.from({ length: 361 }, (_, index) => retentionPrompt(
+      "sparse", index === 120 ? "middle evidence" : `<heartbeat> hidden ${index}`,
+      new Date(Date.UTC(2026, 0, 1) + index).toISOString(),
+    ));
+    storage.ingestMany(events);
+    const nodes = storage.getSummaryNodesForSession("sparse");
+    assert.deepEqual(nodes.flatMap((node) => node.source_ids), [events[120].event_id]);
+  } finally {
+    storage.close();
+  }
+});
+
 test("the first new prompt refreshes a fully retained session without replacing its history", () => {
   const config = loadConfig({ home: tempHome(), env: { CODEX_LCM_RETENTION_DAYS: "30" } });
   const archived = normalizeHookEvent({
