@@ -285,11 +285,15 @@ export function summarySearchText(summary: SessionMemorySummary): string {
   ].join("\n");
 }
 
-export function buildLeafSummaryNode(events: NormalizedEvent[]): SummaryNode {
+export function retainedSignalText(event: NormalizedEvent): string {
+  return truncateText(eventSignalText(event), 180);
+}
+
+export function buildLeafSummaryNode(events: NormalizedEvent[], signalText = eventSignalText): SummaryNode {
   const sorted = [...events].sort((a, b) => a.timestamp.localeCompare(b.timestamp) || a.event_id.localeCompare(b.event_id));
   const first = sorted[0];
   const latest = sorted.at(-1) ?? first;
-  const signals = sorted.map(eventSignalText).filter((text) => text.length > 0);
+  const signals = sorted.map(signalText).filter((text) => text.length > 0);
   const topics = extractTopics(signals);
   const summaryText = [
     `D0 leaf summary covering ${sorted.length} high-signal events.`,
@@ -351,22 +355,27 @@ export function buildCondensedSummaryNode(nodes: SummaryNode[], depth: number): 
   };
 }
 
-export function buildSessionMemorySummary(events: NormalizedEvent[], retained?: SessionMemorySummary): SessionMemorySummary {
+export function buildSessionMemorySummary(
+  events: NormalizedEvent[],
+  history?: SessionMemorySummary | Pick<SessionMemorySummary, "tools">,
+  signalText = eventSignalText,
+): SessionMemorySummary {
+  const retained = history && "session_id" in history ? history : undefined;
   const sorted = [...events].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
   const summaryEvents = sorted.filter(isSummarySourceEvent);
   const sessionId = sorted[0]?.session_id ?? retained?.session_id ?? "";
   const latest = sorted.at(-1);
   const livePrompts = summaryEvents
     .filter((event) => event.hook_event === "UserPromptSubmit" || event.hook_event === "Note")
-    .map(eventSignalText)
+    .map(signalText)
     .filter((text) => text.length > 0);
   const liveOutcomes = summaryEvents
     .filter((event) => event.hook_event === "Stop" || event.hook_event === "PreCompact" || event.hook_event === "PostCompact")
-    .map(eventSignalText)
+    .map(signalText)
     .filter((text) => text.length > 0);
   const prompts = prependRetainedSignals(retained?.key_prompts, livePrompts);
   const outcomes = prependRetainedSignals(retained?.outcomes, liveOutcomes);
-  const tools = uniqueStrings([...(retained?.tools ?? []), ...sorted
+  const tools = uniqueStrings([...(history?.tools ?? []), ...sorted
     .map((event) => event.tool_name || stringField(event.payload.tool_name) || stringField(event.payload.toolName))
     .filter((tool): tool is string => typeof tool === "string" && tool.length > 0 && !tool.startsWith("mcp__codex_lcm__"))])
     .slice(0, 8);

@@ -31,6 +31,7 @@ import {
   segmentsNeedRawJsonClearing,
 } from "./storage-persistence.ts";
 import { registerStoredEventReader } from "./stored-event.ts";
+import { prepareRetainedSummaries } from "./storage-summaries.ts";
 
 const LEGACY_RELATIVE_PATH = "segments/legacy.jsonl";
 const DEFAULT_SEGMENT_CAP_BYTES = 64 * 1024 * 1024;
@@ -307,23 +308,31 @@ function expireSegments(
   if (config.retentionDays === undefined) return { expired: 0, errors: [] };
   const cutoff = now.getTime() - config.retentionDays * 24 * 60 * 60 * 1_000;
   const expired = new Map<string, SegmentRecord>();
+  const retained = db && prepareRetainedSummaries(db);
   const correctedTimestamps = new Map<string, string>();
   const errors: string[] = [];
   for (const record of readManifest(config.manifestPath).segments) {
     if (!(Date.parse(record.last_timestamp) < cutoff)) continue;
+    let events: readonly NormalizedEvent[];
     try {
       // Older manifests recorded the last appended timestamp, which can understate the newest event.
-      const { events, malformedLineCount } = readSegmentLog(config, record);
-      if (malformedLineCount > 0 || events.length !== record.event_count) {
+      const log = readSegmentLog(config, record);
+      events = log.events;
+      if (log.malformedLineCount > 0 || events.length !== record.event_count) {
         throw new Error(`Segment event count failed: ${record.id}`);
       }
       const newest = events.length === 0 ? record.last_timestamp : newestEventTimestamp(events);
       if (newest === undefined) throw new Error(`Segment timestamp could not be verified: ${record.id}`);
-      if (Date.parse(newest) < cutoff) expired.set(record.id, record);
-      else correctedTimestamps.set(record.id, newest);
+      if (!(Date.parse(newest) < cutoff)) {
+        correctedTimestamps.set(record.id, newest);
+        continue;
+      }
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error));
+      continue;
     }
+    retained?.add(events);
+    expired.set(record.id, record);
   }
   if (expired.size === 0 && correctedTimestamps.size === 0) return { expired: 0, errors };
 
@@ -345,6 +354,7 @@ function expireSegments(
     try {
       const previouslyIndexed = indexedRawLogState(db);
       invalidateRawLogState(db);
+      retained?.save();
       for (const record of expired.values()) {
         db.prepare("DELETE FROM event_fts WHERE rowid IN (SELECT rowid FROM events WHERE segment_id = ?1)").run(record.id);
         db.prepare("DELETE FROM file_refs WHERE observed_event_id IN (SELECT event_id FROM events WHERE segment_id = ?1)").run(record.id);

@@ -13,9 +13,10 @@ import { createSearchIndexTables, initializeStorageSchema } from "./storage-sche
 import { segmentStorageHealth } from "./raw-segments.ts";
 import { STORED_EVENT_JSON_SQL } from "./stored-event.ts";
 import {
-  HAS_EXPIRED_SUMMARY_SOURCE_SQL,
+  ensureRetainedSummaries,
   getSummaryBackfillSessionIds,
   rebuildSessionMemorySummary,
+  restoreRetainedSummaries,
   shouldRebuildSessionMemorySummary,
 } from "./storage-summaries.ts";
 import { extractEventMetadata, extractSessionMetadata, isCodexLcmToolEvent, isSearchIndexEvent, maxNullable, scalar, summarizeSessions, countEventsByHook } from "./storage-sessions.ts";
@@ -196,30 +197,18 @@ export function rawHealth(config: LcmConfig, indexError: string | undefined): He
 }
 
 export function clearDerivedIndex(db: DatabaseSync): void {
-  const replaceableNodes = `
-    SELECT rowid FROM summary_nodes
-    WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0)
-      AND NOT ${HAS_EXPIRED_SUMMARY_SOURCE_SQL}
-  `;
-  const replaceableSummaries = `
-    SELECT rowid FROM session_summaries
-    WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE event_count = 0)
-      AND NOT ${HAS_EXPIRED_SUMMARY_SOURCE_SQL}
-      AND session_id NOT IN (SELECT session_id FROM summary_nodes)
-  `;
   db.exec(`
-    DELETE FROM summary_node_fts WHERE rowid IN (${replaceableNodes});
-    DELETE FROM summary_nodes WHERE rowid IN (${replaceableNodes});
-    DELETE FROM session_summary_fts WHERE rowid IN (${replaceableSummaries});
-    DELETE FROM session_summaries WHERE rowid IN (${replaceableSummaries});
+    DELETE FROM summary_node_fts;
+    DELETE FROM summary_nodes;
+    DELETE FROM session_summary_fts;
+    DELETE FROM session_summaries;
     DELETE FROM event_fts;
     DELETE FROM file_refs;
     DELETE FROM events;
-    DELETE FROM sessions WHERE event_count <> 0
-      AND session_id NOT IN (SELECT session_id FROM session_summaries UNION SELECT session_id FROM summary_nodes);
-    UPDATE sessions SET event_count = 0 WHERE event_count <> 0;
+    DELETE FROM sessions WHERE event_count <> 0;
+    DELETE FROM index_metadata;
   `);
-  db.prepare("DELETE FROM index_metadata").run();
+  restoreRetainedSummaries(db);
 }
 
 export function knownEventIds(db: DatabaseSync | undefined, rawLogPath: string, eventIds: readonly string[]): Set<string> {
@@ -314,6 +303,7 @@ export function currentRawLogState(config: LcmConfig): RawLogState {
 
 export function initializeIndex(db: DatabaseSync): void {
   const { backfillSessionMetadata } = initializeStorageSchema(db);
+  ensureRetainedSummaries(db);
   backfillExistingEventMetadata(db);
   if (backfillSessionMetadata) backfillExistingSessionMetadata(db);
   migrateSearchIndexes(db);
